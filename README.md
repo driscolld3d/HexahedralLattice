@@ -21,9 +21,8 @@ Used libraries can be easily installed with `pip install -r requirements.txt`.
 * [CuPy](https://github.com/cupy/cupy) for CUDA accelerated NumPy,
 * [PyPardiso](https://github.com/haasad/PyPardiso) for a parallelized CPU solver,
 * [embreex](https://github.com/trimesh/embreex) for fast ray intersections,
-* [trimesh](https://github.com/mikedh/trimesh) as fallback option for other methods,
 * [tqdm](https://github.com/tqdm/tqdm) for progress bars,
-* [Mayavi](https://github.com/enthought/mayavi) and [Polyscope](https://github.com/nmwsharp/polyscope) for nice visuals.
+* [PyVista](https://github.com/pyvista/pyvista), [pyvistaqt](https://github.com/pyvista/pyvistaqt), and [PySide6](https://doc.qt.io/qtforpython/) for mesh and field visualization.
 
 
 ## Run Examples

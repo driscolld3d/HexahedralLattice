@@ -1,4 +1,23 @@
-from femUtil import *
+import numpy as np
+import scipy.sparse as sparse
+import scipy.sparse.linalg as spla
+
+from drbutil import (
+    Mr2D,
+    cross,
+    facesToEdges,
+    inner1d,
+    intersectEdgesWithRay2D,
+    loadObjFile,
+    norm,
+    normVec,
+    pad2Dto3D,
+    quadsToTris,
+    rollRows,
+    simpleDets3x3,
+)
+from femUtil import embreeFound, eps, igl, iglFound
+from vizUtil import register_edge_wireframe, register_vector_field, show_viz, viz_available
 
 class PadObject:
     
@@ -37,10 +56,7 @@ class PadObject:
         else:
             if iglFound:
                 self.qNormals = igl.per_vertex_normals(self.qVerts, quadsToTris(np.vstack([self.quads, np.roll(self.quads, 1, axis=1)])))
-            elif trimeshFound:
-                self.qtm = trimesh.Trimesh(self.qVerts, self.quads)
-                self.qNormals = self.qtm.vertex_normals.copy()
-            else: # fallback
+            else:
                 self.qNormals = np.zeros_like(self.qVerts)
                 for vIdx in range(len(self.qVerts)):
                     qs = self.quads[np.any(self.quads == vIdx, axis=1)]
@@ -75,39 +91,20 @@ class PadObject:
                     self.pVerts[pIdx] = pOuter
         else:
             if embreeFound:
+                from femUtil import TriangleMesh, rtc, rtcs
+
                 if not hasattr(self, 'scene'):
                     self.embreeDevice = rtc.EmbreeDevice()
                     self.scene = rtcs.EmbreeScene(self.embreeDevice)
-                    mesh = TriangleMesh(self.scene, self.tVerts[self.tris])
+                    TriangleMesh(self.scene, self.tVerts[self.tris])
 
-                qVerts = np.float32(np.tile(self.qVerts, [2,1]))
+                qVerts = np.float32(np.tile(self.qVerts, [2, 1]))
                 qNormals = np.float32(np.vstack([self.qNormals, -self.qNormals]))
-                dsts = self.scene.run(qVerts - qNormals * eps, qNormals, query='DISTANCE').reshape(2,-1)
-                dists = np.min(dsts, axis=0) * (1-np.argmin(dsts, axis=0)*2)
-
-            elif trimeshFound: # something is wrong here
-                if not hasattr(self, 'tm'):
-                    self.tm = trimesh.Trimesh(self.tVerts, self.tris)
-
-                dists = np.zeros(len(self.qVerts), np.float32)
-                triIdxs, rayIdxs, hitPoints = self.tm.ray.intersects_id(self.qVerts, -self.qNormals, return_locations=True, multiple_hits=False)
-                dists[rayIdxs] = norm(self.qVerts[rayIdxs] - hitPoints)
-
-                dsts = np.zeros(len(self.qVerts), np.float32)
-                triIdxs, rayIdxz, hitPoints = self.tm.ray.intersects_id(self.qVerts, self.qNormals, return_locations=True, multiple_hits=False)
-                dsts[rayIdxz] = norm(self.qVerts[rayIdxz] - hitPoints)
-
-                #print(dsts.min(), dsts.max(), dsts.mean(), dsts.sum())
-                #print(dists.min(), dists.max(), dists.mean(), dists.sum())
-                rIdxs = np.unique(np.concatenate([rayIdxs, rayIdxz]))
-    
-                m = dsts[rIdxs] < dists[rIdxs]
-                if np.any(m):
-                    dists[rIdxs[m]] = -dsts[rIdxs[m]]
-
+                dsts = self.scene.run(qVerts - qNormals * eps, qNormals, query='DISTANCE').reshape(2, -1)
+                dists = np.min(dsts, axis=0) * (1 - np.argmin(dsts, axis=0) * 2)
             else:
-                print('install either embreex, pyembree or trimesh')
-            
+                raise RuntimeError('install embreex or pyembree')
+
             qEdges = facesToEdges(self.quads)
             mel = norm(self.qVerts[qEdges[:,0]] - self.qVerts[qEdges[:,1]]).mean()
             dists = np.clip(dists, -mel, mel)
@@ -168,7 +165,9 @@ class PadObject:
         return U @ Vt
 
     def show(self):
-        mlab.figure()
+        if not viz_available():
+            print('PyVista, pyvistaqt, and PySide6 are required for visualization.')
+            return
 
         if not hasattr(self, 'dVerts'):
             self.dVerts = self.qVerts.copy()
@@ -178,59 +177,39 @@ class PadObject:
         tVerts = self.tVerts
         pVerts = self.pVerts
         qVerts = self.qVerts
-        dVerts = self.dVerts
         qNormals = self.qNormals
         if self.nDim == 2:
-            tVerts, pVerts, qVerts, dVerts, qNormals = map(pad2Dto3D, [tVerts, pVerts, qVerts, dVerts, qNormals])
-            
-        x,y,z = tVerts.T
-        eTris = toEdgeTris(facesToEdges(self.tris))
-        tPlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh', color = (0,0,0), tube_radius = self.sf * 1.25)
+            tVerts, pVerts, qVerts, qNormals = map(pad2Dto3D, [tVerts, pVerts, qVerts, qNormals])
 
-        x,y,z = qVerts.T
-        eTris = toEdgeTris(facesToEdges(self.quads))
-        qPlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh',  color = (0.125,0.5,1), tube_radius = self.sf * 2.5)
-
-        x,y,z = pVerts.T
-        pPlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh',  color = (0,1,0), tube_radius = self.sf * 2.5)
-
-        x,y,z = qVerts.T
-        u,v,w = qNormals.T
-        nPlot = mlab.quiver3d(x, y, z, u, v, w, color = (1,0,0), scale_factor=0.25)
-
-if sys.platform == 'win32': # some TVTK issue on linux?
-    
-    class PadVisual(HasTraits):
-        p = Range(0, 10, 0)
-        scene = Instance(MlabSceneModel, ())
-        meshPlot = Instance(PipelineBase)
-        view = View(Item('scene', editor=SceneEditor(scene_class=MayaviScene), show_label=False), Group('p'), resizable=True)
-
-        def show(self, pObj):
-            self.pObj = pObj
-            self.eTris = toEdgeTris(facesToEdges(self.pObj.quads))
-            self.configure_traits()        
-
-        @on_trait_change('p, scene.activated')
-        def update_plot(self):
-            p = min(len(self.pObj.dVertss)-1, self.p)
-            dVerts = self.pObj.dVertss[p]
-
-            if not hasattr(self, 'ePlot'):
-                x,y,z = np.vstack([self.pObj.qVerts, self.pObj.pVerts]).T
-                eTris = toEdgeTris(np.transpose([np.arange(len(self.pObj.qVerts)), np.arange(len(self.pObj.qVerts))+len(self.pObj.qVerts)]))
-                self.ePlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh',  color = (0,1,1), tube_radius=0.005)
-
-                x,y,z = self.pObj.qVerts.T
-                self.qPlot = mlab.triangular_mesh(x, y, z, self.eTris, representation = 'mesh',  color = (0.125,0.5,1), tube_radius = self.pObj.sf * 2.5)
-
-                x,y,z = self.pObj.pVerts.T
-                self.pPlot = mlab.triangular_mesh(x, y, z, self.eTris, representation = 'mesh',  color = (0,1,0), tube_radius = self.pObj.sf * 2.5)
-
-                x,y,z = dVerts.T
-                self.dPlot = mlab.triangular_mesh(x, y, z, self.eTris, representation = 'mesh',  color = (1,0,0), tube_radius = self.pObj.sf * 5)
-            else:
-                self.dPlot.mlab_source.points = dVerts
+        register_edge_wireframe(
+            'hull_tris',
+            tVerts,
+            facesToEdges(self.tris),
+            radius=self.sf * 1.25,
+            color=(0, 0, 0),
+        )
+        register_edge_wireframe(
+            'pad_quads',
+            qVerts,
+            facesToEdges(self.quads),
+            radius=self.sf * 2.5,
+            color=(0.125, 0.5, 1),
+        )
+        register_edge_wireframe(
+            'projected_quads',
+            pVerts,
+            facesToEdges(self.quads),
+            radius=self.sf * 2.5,
+            color=(0, 1, 0),
+        )
+        register_vector_field(
+            'normals',
+            qVerts,
+            qNormals,
+            length=0.25,
+            color=(1, 0, 0),
+        )
+        show_viz(title='Pad projection')
 
 
 if __name__ == "__main__":
@@ -246,6 +225,6 @@ if __name__ == "__main__":
 
     pObj.show()
 
-    pVis = PadVisual()
-    pVis.show(pObj)
+    from interactiveViz import show_pad_visual
+    show_pad_visual(pObj)
 

@@ -1,18 +1,39 @@
+import builtins
+import sys
+
 try:
-    from drbutil import *
+    from drbutil import (
+        computeJacobians,
+        computeTetraVolumes,
+        computeTriangleAreas,
+        cpuCount,
+        faceToEdges,
+        facesToTris,
+        generateHexGridSamples,
+        generateQuadGridSamples,
+        generateTetGridSamples,
+        generateTriGridSamples,
+        hexOrderDg2BT,
+        hexaToEdges,
+        hexaToTetras,
+        igl,
+        norm,
+        normZeroToOne,
+        np,
+        pad2Dto3D,
+        ringNeighborElements,
+        simpleDets2x2,
+        simpleDets3x3,
+        tqdm,
+    )
 except ImportError:
     drbutilFound = False
 else:
     drbutilFound = True
-
-try:
-    import polyscope as ps
-except ImportError:
-    polyscopeFound = False
-else:
-    polyscopeFound = True
-    ps.set_up_dir('z_up')
-    ps.init()
+    eps = builtins.eps
+    quadVerts = builtins.quadVerts
+    cubeVerts = builtins.cubeVerts
+    sixCubeFaces = builtins.sixCubeFaces
 
 try:
     import igl
@@ -27,13 +48,6 @@ except ImportError:
     cupyFound = False
 else:
     cupyFound = True
-
-try:
-    import trimesh
-except ImportError:
-    trimeshFound = False
-else:
-    trimeshFound = True
 
 try:
     from embreex import rtcore as rtc
@@ -154,13 +168,11 @@ def computeOptiPoint(cIdx, cells, vts, useBB = False):
         mSJs.append(computeJacobians(tVts[nCells], True).min())
 
     if useBB:
-        x,y,z = sPts.T
-        s = z*0+1
-        scals = normZeroToOne(mSJs)**0.5
-        sPlot = mlab.quiver3d(x, y, z, s, s, s, scalars = scals, scale_factor = 0.0025, mode='sphere')
-        sPlot.glyph.color_mode = 'color_by_scalar'
-        sPlot.glyph.glyph_source.glyph_position = 'center'
-        sys.exit()
+        from vizUtil import register_point_markers, show_viz, viz_available
+        if viz_available():
+            scals = normZeroToOne(mSJs) ** 0.5
+            register_point_markers('opti_samples', sPts, scalars=scals, radius=0.0025)
+            show_viz(title='Optimization samples')
 
     return sPts[np.argmax(mSJs)]   
 
@@ -346,7 +358,7 @@ def computeBarycentricWeights(verts, tVerts, nDim, innerOnly = False, hullTolera
     else:
         if iglFound and innerOnly and not hullTolerance:
             hullVerts, hullTris = innerOnly
-            windingNumbers = np.abs(igl.fast_winding_number_for_meshes(np.array(hullVerts, np.float64, order='F'), hullTris, verts))
+            windingNumbers = np.abs(igl.fast_winding_number(np.array(hullVerts, np.float64, order='F'), np.asarray(hullTris, np.int64), verts))
             
         tVols = computeTetraVolumes(tVerts, False)
         subTVerts = tVerts[:,[[1,2,3],[0,3,2],[0,1,3],[0,2,1]]].reshape(-1, nDim, nDim)

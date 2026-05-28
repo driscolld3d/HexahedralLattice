@@ -1,5 +1,72 @@
-from femUtil import *
-from PadObject import *
+import builtins
+import os
+import sys
+from timeit import default_timer as time
+
+import numpy as np
+import scipy.sparse as sparse
+import scipy.sparse.linalg as spla
+
+from drbutil import (
+    Mr2D,
+    Mr3D,
+    cantorPiKV,
+    cantorPiV,
+    computeJacobians,
+    computeMinEulerAngles,
+    computeMinTransformation,
+    computePrincipalStress,
+    computeRotationAngles,
+    cross,
+    edgesIntersect2D,
+    edgesToPath,
+    edgesToPaths,
+    faceToEdges,
+    facesToEdges,
+    filterForSingleEdges,
+    flatten,
+    hexOrderBT2Dg,
+    hexaToEdges,
+    hexaToFaces,
+    hexasToEdges,
+    hexasToFaces,
+    icdf,
+    inner1d,
+    innerNxM,
+    innerVxM,
+    loadStressFile,
+    mat2Dto3D,
+    norm,
+    normVec,
+    orthogonalizeOrientations,
+    outer2dWeighted,
+    pad2Dto3D,
+    pathToEdges,
+    quadsToTris,
+    reIndexIndices,
+    rotateAsToB,
+    tetraToFaces,
+    tetrasToFaces,
+    tetsToEdges,
+    tqdm,
+    writeMeshFile,
+    writeObjFile,
+    writePlyFile,
+)
+from femUtil import (
+    computeBarycentricWeights,
+    computeOptiPoint,
+    embreeFound,
+    igl,
+    lassoShrink,
+    pypardisoFound,
+)
+from PadObject import PadObject
+from vizUtil import register_edge_wireframe, register_vector_field, show_viz, viz_available
+
+cubeVerts = builtins.cubeVerts
+sixCubeFaces = builtins.sixCubeFaces
+tmpDir = builtins.tmpDir
 
 
 # quad and hex filter kernels
@@ -252,7 +319,11 @@ class CubeObject:
         while not hasattr(self, 'solver'):
             try:
                 Mplus = (M + sparse.eye(M.shape[0]).tocsc() * c) if trys else M                
-                self.solver = pypardiso.factorized(Mplus) if pypardisoFound else spla.factorized(Mplus)
+                if pypardisoFound:
+                    import pypardiso
+                    self.solver = pypardiso.factorized(Mplus)
+                else:
+                    self.solver = spla.factorized(Mplus)
             except RuntimeError as e:
                 if 'singular' in e.args[0]:
                     c *= 10
@@ -278,34 +349,12 @@ class CubeObject:
         self.nWeights = np.zeros_like(self.nIdxs[:,0], dtype=np.float32)
         self.Ralpha = np.ones((self.nVerts, self.nNeighbors*nFan)) / 2
 
-        if self.nDim == 2:
-            tm = trimesh.Trimesh(self.verts, self.ts)
-            bLoop = np.bool_(igl.is_border_vertex(self.verts, self.ts))
-
         for idx, col in tqdm(enumerate(self.L), total = self.L.shape[0], ascii=True, desc='weights'):
             msk = col.indices != idx
             indices = col.indices[msk]
             values  = col.data[msk]
-            if True or self.nDim == 3: # default, only spokes
-                self.nIdxs[idx,0,:len(indices)] = indices
-                self.nWeights[idx,:len(indices)] = values
-            else: # experimental for 2D, with rims
-                fIdxs = tm.vertex_faces[idx]
-                es = facesToEdges(tm.faces[fIdxs[fIdxs >= 0]])
-
-                p = edgesToPath(es[np.all(es!=idx,axis=1)])
-                es = np.transpose([p, np.roll(p, -1)])
-                es = np.vstack([es, es[:,::-1]])
-                es = np.vstack([es, np.transpose([p, [idx]*len(p)])])
-
-                self.nIdxs[idx,:,:len(es)] = es.T           
-                em = bLoop[es].all(axis=1)
-                em[:len(p)*2] = True
-                
-                cM = igl.cotmatrix(self.verts[col.indices], reIndexIndices(tm.faces[fIdxs[fIdxs>=0]]))
-                fes = reIndexIndices(es)
-                self.nWeights[idx,:len(es)] = cM[fes[:,0], fes[:,1]]
-                self.nWeights[idx,:len(es)] *= (1+em)
+            self.nIdxs[idx,0,:len(indices)] = indices
+            self.nWeights[idx,:len(indices)] = values
 
         self.Ralpha = self.Ralpha.reshape(self.nVerts, -1, 1, 1)
 
@@ -523,6 +572,7 @@ class CubeObject:
                                 break
         else:
             if embreeFound and not self.cfgParams.hullTolerance:
+                from femUtil import TriangleMesh, rtc, rtcs
                 embreeDevice = rtc.EmbreeDevice()
                 scene = rtcs.EmbreeScene(embreeDevice)
                 mesh = TriangleMesh(scene, self.cVerts[self.tris[self.boundaryTrisMask]])
@@ -771,53 +821,65 @@ class CubeObject:
             print('Ea: ' + ('%0.6f, '*len(vals))%tuple(vals))
 
     def show(self, cubed = True, withField = True):
-        mlab.figure()
+        if not viz_available():
+            print('PyVista, pyvistaqt, and PySide6 are required for visualization.')
+            return
 
         es = facesToEdges(self.ts) if self.nDim == 2 else tetsToEdges(self.ts)
-        eTris = toEdgeTris(es)
 
         verts = self.cVerts if cubed else self.verts
         verts = pad2Dto3D(verts) if self.nDim == 2 else verts
-        col = (1,1,1) if cubed else (0,0,0)
+        col = (1, 1, 1) if cubed else (0, 0, 0)
 
-        # BBox
-        M = (mat2Dto3D(self.MinitRot) if self.nDim == 2 else self.MinitRot) if cubed else np.eye(3)
-        vMin = np.dot(verts, M.T).min(axis=0)
-        vMax = np.dot(verts, M.T).max(axis=0)
-        vs = (cubeVerts/2 + 0.5) * (vMax-vMin) + vMin
-        vs = np.dot(vs, M)
-        bx,by,bz = vs.T
-        mlab.triangular_mesh(bx,by,bz, toEdgeTris(facesToEdges(sixCubeFaces)), representation = 'mesh', color = (0.5,0.5,0.5), tube_radius = self.sf*0.5)
+        m = (mat2Dto3D(self.MinitRot) if self.nDim == 2 else self.MinitRot) if cubed else np.eye(3)
+        vMin = np.dot(verts, m.T).min(axis=0)
+        vMax = np.dot(verts, m.T).max(axis=0)
+        vs = (cubeVerts / 2 + 0.5) * (vMax - vMin) + vMin
+        vs = np.dot(vs, m)
+        register_edge_wireframe(
+            'bbox',
+            vs,
+            facesToEdges(sixCubeFaces),
+            radius=self.sf * 0.5,
+            color=(0.5, 0.5, 0.5),
+        )
 
-        # tris / tets
-        x,y,z = verts.T
-        mPlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh',  color = col, tube_radius = self.sf/5)
+        register_edge_wireframe(
+            'input_mesh',
+            verts,
+            es,
+            radius=self.sf / 5,
+            color=col,
+        )
 
         if withField:
-            x,y,z = np.repeat(verts.T, self.nDim, axis=1)
+            stress_origins = np.repeat(verts, self.nDim, axis=0)
             pStress = np.vstack(innerNxM(self.pStress, self.R)) if cubed else self.pStress
             sDirs = np.vstack(pStress)
-            u,v,w = pad2Dto3D(sDirs).T if self.nDim == 2 else sDirs.T
-            scals = np.tile(np.arange(self.nDim)[::-1], len(verts))
-            self.sPlot = mlab.quiver3d(x, y, z, u, v, w, scalars = scals)
-            self.sPlot.glyph.color_mode = 'color_by_scalar'
-            self.sPlot.glyph.glyph_source.glyph_source.glyph_type = 'dash'
-            self.sPlot.glyph.glyph_source.glyph_position = 'center'
+            stress_vecs = pad2Dto3D(sDirs) if self.nDim == 2 else sDirs
+            stress_scals = np.tile(np.arange(self.nDim)[::-1], len(verts))
+            register_vector_field(
+                'principal_stress',
+                stress_origins,
+                stress_vecs,
+                scalars=stress_scals,
+                radius=self.sf * 0.5,
+            )
 
-        # quads / hexas
         if hasattr(self, 'gVertz'):
-            verts = pad2Dto3D(self.gVertz) if self.nDim == 2 else self.gVertz
-            x,y,z = np.repeat(verts.T, self.nDim, axis=1)
-            sDirs = np.vstack(self.gStress)
-
+            gVerts = pad2Dto3D(self.gVertz) if self.nDim == 2 else self.gVertz
             if not cubed and withField:
-                u,v,w = pad2Dto3D(sDirs).T if self.nDim == 2 else sDirs.T
-                scals = np.tile(np.arange(self.nDim), len(verts))
-                self.sPlot = mlab.quiver3d(x, y, z, u, v, w, scalars = scals)
-                self.sPlot.glyph.color_mode = 'color_by_scalar'
-                self.sPlot.glyph.glyph_source.glyph_source.glyph_type = 'dash'
-                self.sPlot.glyph.glyph_source.glyph_position = 'center'
-                self.sPlot.module_manager.scalar_lut_manager.lut.table = rgb2rgba(np.eye(3)*255)
+                stress_origins = np.repeat(gVerts, self.nDim, axis=0)
+                sDirs = np.vstack(self.gStress)
+                stress_vecs = pad2Dto3D(sDirs) if self.nDim == 2 else sDirs
+                stress_scals = np.tile(np.arange(self.nDim), len(gVerts))
+                register_vector_field(
+                    'grid_stress',
+                    stress_origins,
+                    stress_vecs,
+                    scalars=stress_scals,
+                    radius=self.sf * 0.5,
+                )
 
         if hasattr(self, 'cells'):
             mSJs = computeJacobians(self.gVertz[self.cells], True)
@@ -825,10 +887,16 @@ class CubeObject:
             for c, mSJ in zip(self.cells, mSJs):
                 self.gHeat[c] = np.minimum(self.gHeat[c], mSJ)
 
-            eTris = toEdgeTris(facesToEdges(self.cells) if self.nDim == 2 else hexasToEdges(self.cells))
+            lattice_edges = facesToEdges(self.cells) if self.nDim == 2 else hexasToEdges(self.cells)
             gVerts = self.gVerts if cubed else self.gVertz
-            x,y,z = pad2Dto3D(gVerts).T if self.nDim == 2 else gVerts.T
-            mPlot = mlab.triangular_mesh(x, y, z, eTris, scalars = self.gHeat, representation = 'mesh', tube_radius = self.sf)
+            gVerts = pad2Dto3D(gVerts) if self.nDim == 2 else gVerts
+            register_edge_wireframe(
+                'lattice',
+                gVerts,
+                lattice_edges,
+                radius=self.sf,
+                scalars=self.gHeat,
+            )
 
     def restoreInitShape(self):
         if self.isRestored:
@@ -937,93 +1005,6 @@ class CubeObject:
         if hasattr(self, 'vmStrezz'):
             np.savetxt(fileName.split('.')[0]+'.vms', self.vmStrezz)
         
-if sys.platform == 'win32': # some TVTK issue on linux?
-
-    class CubeVisual(HasTraits):
-
-        p = Range(0, 1000, 0)
-        scene = Instance(MlabSceneModel, ())
-        meshPlot = Instance(PipelineBase)
-
-        view = View(Item('scene', editor=SceneEditor(scene_class=MayaviScene), show_label=False),
-                    Group('p'), resizable=True)
-
-        def showPlot(self, cObj):
-            self.cObj = cObj
-            self.eTris = toEdgeTris(facesToEdges(self.cObj.ts) if self.cObj.nDim == 2 else tetsToEdges(self.cObj.ts))
-            self.configure_traits()        
-
-
-        @on_trait_change('p, scene.activated')
-        def update_plot(self):
-            p = min(len(self.cObj.cVertss)-1, self.p)
-
-            cVerts = pad2Dto3D(self.cObj.cVertss[p]) if self.cObj.nDim == 2 else self.cObj.cVertss[p]
-            rStress = innerNxM(innerNxM(innerNxM(self.cObj.pStress, [self.cObj.MinitRot]), self.cObj.Rs[p]), [self.cObj.MinitRot.T])
-            R = np.vstack(rStress)
-            Rdirs = pad2Dto3D(R) if self.cObj.nDim == 2 else R
-            Rdirs *= self.cObj.pStressE.reshape(-1,1) ** 0.5
-
-            heatScals = self.cObj.ctss[p] if hasattr(self.cObj, 'ctss') else computeMinEulerAngles(np.eye(3), rStress)
-            M = self.cObj.MinitRot if self.cObj.isRestored else np.eye(self.cObj.nDim)
-            if self.cObj.nDim == 2:
-                vMin = np.dot(cVerts[:,:-1], M.T).min(axis=0)
-                vMax = np.dot(cVerts[:,:-1], M.T).max(axis=0)
-                boxVerts = (cubeVerts[:,:-1]/2 + 0.5) * (vMax-vMin) + vMin   
-                boxVerts = pad2Dto3D(np.dot(boxVerts, M))
-            else:
-                vMin = np.dot(cVerts, M.T).min(axis=0)
-                vMax = np.dot(cVerts, M.T).max(axis=0)
-                boxVerts = (cubeVerts/2 + 0.5) * (vMax-vMin) + vMin
-                boxVerts = np.dot(boxVerts, M)
-            bx,by,bz = boxVerts.T
-
-            if not hasattr(self, 'vPlot'):
-
-                x,y,z = pad2Dto3D(self.cObj.verts).T if self.cObj.nDim == 2 else self.cObj.verts.T
-                self.vPlot = mlab.triangular_mesh(x, y, z, self.eTris, representation = 'mesh', color = (1,1,1), tube_radius = self.cObj.sf/5)
-
-                if hasattr(self.cObj, 'aIdxs'):
-                    s = np.ones(len(self.cObj.aIdxs))
-                    self.sPlot = mlab.quiver3d(x[self.cObj.aIdxs], y[self.cObj.aIdxs], z[self.cObj.aIdxs], s, s, s, color=(1,1,1), scale_factor = self.cObj.sf*2, mode='sphere')
-                    self.sPlot.glyph.color_mode = 'color_by_scalar'
-                    self.sPlot.glyph.glyph_source.glyph_position = 'center'
-
-                x,y,z = cVerts.T
-                self.uPlot = mlab.triangular_mesh(x, y, z, self.eTris, representation = 'mesh', color = (0,0,0), tube_radius = self.cObj.sf/5)
-                self.bPlot = mlab.triangular_mesh(bx, by, bz, toEdgeTris(facesToEdges(sixCubeFaces)), representation = 'mesh', color = (0.75,0.75,0.75), tube_radius = self.cObj.sf*0.5)
-
-                self.hPlot = mlab.quiver3d(x, y, z, x*0+1, y*0+1, z*0+1, scalars = heatScals, mode='sphere', scale_factor = self.cObj.sf*5)
-                self.hPlot.glyph.color_mode = 'color_by_scalar'
-                self.hPlot.glyph.glyph_source.glyph_position = 'center'
-
-                x,y,z = np.repeat(cVerts, self.cObj.nDim, axis=0).T
-                u,v,w = Rdirs.T
-                scals = np.tile(np.arange(self.cObj.nDim)[::-1], self.cObj.nVerts)
-                self.rPlot = mlab.quiver3d(x, y, z, u, v, w, scalars = scals)
-                self.rPlot.glyph.color_mode = 'color_by_scalar'
-                self.rPlot.glyph.glyph_source.glyph_source.glyph_type = 'dash'
-                self.rPlot.glyph.glyph_source.glyph_position = 'center'
-
-                cntr = np.repeat([self.cObj.centerInit], 3, axis=0)
-                x,y,z = pad2Dto3D(cntr).T if self.cObj.nDim == 2 else cntr.T
-                u,v,w = mat2Dto3D(self.cObj.MinitRot).T if self.cObj.nDim == 2 else self.cObj.MinitRot.T
-                self.mPlot = mlab.quiver3d(x, y, z, u, v, w, scalars = [3,2,1])
-                self.mPlot.glyph.color_mode = 'color_by_scalar'
-                self.mPlot.glyph.glyph_source.glyph_source.glyph_type = 'dash'
-                self.mPlot.glyph.glyph_source.glyph_position = 'center'
-
-            else:
-                self.uPlot.mlab_source.points = cVerts
-                self.bPlot.mlab_source.points = boxVerts
-                self.rPlot.mlab_source.points = np.repeat(cVerts, self.cObj.nDim, axis=0)
-                self.rPlot.mlab_source.vectors = Rdirs
-                self.hPlot.mlab_source.points = cVerts
-                self.hPlot.mlab_source.scalars = heatScals
-                
-                if hasattr(self.cObj, 'aIdxs'):
-                    self.sPlot.mlab_source.points = cVerts[self.cObj.aIdxs]                
-
 if __name__ == "__main__":
 
     # create own config

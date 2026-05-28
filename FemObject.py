@@ -1,4 +1,72 @@
-from femUtil import *
+import os
+from timeit import default_timer as time
+
+import numpy as np
+
+try:
+    import skfem as fem
+    from skfem.helpers import sym_grad
+    from skfem.models.elasticity import lame_parameters, linear_stress
+except ImportError:
+    fem = None
+    sym_grad = None
+    lame_parameters = None
+    linear_stress = None
+
+from drbutil import (
+    cantorPiKV,
+    cantorPiO,
+    cantorPiV,
+    computeJacobians,
+    computePrincipalStress,
+    computeTetraVolumes,
+    computeTriangleAreas,
+    facesToEdges,
+    facesToTris,
+    flatten,
+    hexOrderDg2BT,
+    hexaToEdges,
+    hexaToFaces,
+    hexaToTetras,
+    hexasToEdges,
+    hexasToFaces,
+    icdf,
+    loadObjFile,
+    loadPlyFile,
+    loadStressFile,
+    norm,
+    pad2Dto3D,
+    simpleDets,
+    simpleSign,
+    tetToEdges,
+    tetrasToFaces,
+    tetsToEdges,
+    tqdm,
+    writeMeshFile,
+    writeObjFile,
+    writeStressFile,
+)
+from femUtil import (
+    dg1Project,
+    eps,
+    linear_elasticity,
+    materializeFaceVerts,
+    materializeHexVerts,
+    materializeTetVerts,
+    optimizeTaus,
+    pypardisoFound,
+    solver_pypardiso,
+)
+from vizUtil import (
+    register_edge_wireframe,
+    register_point_markers,
+    register_surface_mesh,
+    register_vector_field,
+    register_volume_mesh,
+    reset_session,
+    show_viz,
+    viz_available,
+)
 
 # FEM constants
 youngs_modulus = 1000.0
@@ -692,47 +760,58 @@ class FemObject:
             np.savetxt(self.getFileName() + '.msjs', np.transpose([np.linspace(0,1,len(mSJs)), mSJs]), fmt='%.6e')
         return self.SJs
 
-    def showPs(self): # somehow only works if called before any use of mayavi
-        if not polyscopeFound or self.nDim < 3:
-            print('Either polyscope is not installed or model is 2D.')
+    def showPs(self):
+        if not viz_available() or self.nDim < 3:
+            print('Either PyVista/Qt is not installed or model is 2D.')
             return
 
+        import pyvista as pv
+
+        reset_session()
         vsInit = self.verts if hasattr(self, 'verts') else self.meshInit.doflocs.T
         if self.mType == 'tet':
             tetsInit = self.ts if hasattr(self, 'ts') else self.meshInit.t.T
-            psMeshInit = ps.register_volume_mesh("input_tetInit", vsInit, tets = tetsInit, enabled=True)
+            scalar = self.vmStress if hasattr(self, 'vmStress') else None
+            register_volume_mesh(
+                'input_tetInit',
+                vsInit,
+                tetsInit,
+                pv.CellType.TETRA,
+                scalars=scalar,
+                scalar_name='vMises',
+            )
         else:
-            hexasInit = self.meshInit.t.T[:,[0,3,6,2,1,5,7,4]]
-            psMeshInit = ps.register_volume_mesh("input_hexInit", vsInit, hexes = hexasInit, enabled=True)
+            hexasInit = self.meshInit.t.T[:, [0, 3, 6, 2, 1, 5, 7, 4]]
+            scalar = self.vmStress if hasattr(self, 'vmStress') else None
+            register_volume_mesh(
+                'input_hexInit',
+                vsInit,
+                hexasInit,
+                pv.CellType.HEXAHEDRON,
+                scalars=scalar,
+                scalar_name='vMises',
+            )
 
-        if hasattr(self, 'vmStress'):
-            psMeshInit.add_scalar_quantity("vMises", self.vmStress, enabled=True)
-            psMeshInit.add_scalar_quantity("icdf", icdf(self.vmStress), enabled=False)
-        if hasattr(self, 'vStress'):
-            psMeshInit.add_scalar_quantity("vStress", self.vStress, enabled=False)
-        if hasattr(self, 'SJs'):
-            hs = self.ts if hasattr(self, 'ts') else self.meshInit.t.T
-            mSJs = np.ones(len(vsInit))
-            np.minimum.at(mSJs, hs.ravel(), self.SJs.ravel())
-            psMeshInit.add_scalar_quantity("mSJs", mSJs, enabled=False, cmap = 'spectral')
-            
         if hasattr(self, 'meshDeformed'):
             vsTrans = self.meshDeformed.doflocs.T
-            if self.mType == 'tet':
-                psTrans = ps.register_volume_mesh("result_tetDeformed", vsTrans, tets = tetsInit)                
-            else:
-                psTrans = ps.register_volume_mesh("result_hexDeformed", vsTrans, hexes = hexasInit)
+            cells = tetsInit if self.mType == 'tet' else hexasInit
+            cell_type = pv.CellType.TETRA if self.mType == 'tet' else pv.CellType.HEXAHEDRON
+            register_volume_mesh(
+                'result_deformed',
+                vsTrans,
+                cells,
+                cell_type,
+                scalars=norm(self.u.reshape(-1, 3)),
+                scalar_name='vMovement',
+                opacity=0.5,
+            )
 
-            psTrans.add_scalar_quantity("vMovement", norm(self.u.reshape(-1,3)))
-            psTrans.add_scalar_quantity("vMises", self.vmStress, enabled=True)
-            psTrans.add_scalar_quantity("icdf", icdf(self.vmStress), enabled=False)
-            psTrans.add_scalar_quantity("pSe0", normZeroToOne(self.pStressE[:,0]), enabled=False)
-            psTrans.add_scalar_quantity("pSe1", normZeroToOne(self.pStressE[:,1]), enabled=False)
-            psTrans.add_scalar_quantity("pSe2", normZeroToOne(self.pStressE[:,2]), enabled=False)
-
-        ps.show()
+        show_viz(title='FEM volume results')
         
     def show(self, showField = True, showVerts = False, showVectors = False, showDeformed = True, showLabels = False):
+        if not viz_available():
+            print('PyVista, pyvistaqt, and PySide6 are required for visualization.')
+            return
 
         if self.mType in ['tri', 'quad']:
             elementsInit = self.ts if hasattr(self, 'ts') else self.meshInit.t.T
@@ -743,106 +822,128 @@ class FemObject:
         elif self.mType == 'hex':
             elementsInit = self.meshInit.t.T[:,[0,3,6,2,1,5,7,4]]
             es = hexasToEdges(elementsInit)
-        eTris = toEdgeTris(es)
 
         verts = self.verts if hasattr(self, 'verts') else self.meshInit.doflocs.T
         vsInit = pad2Dto3D(verts) if self.nDim == 2 else verts
-        x,y,z = vsInit.T
-        scals = icdf(self.vmStress) ** 0.5 if hasattr(self, 'vmStress') else np.zeros_like(x)
-           
-        # init wireframe
-        if self.nDim == 2:
-            self.mPlot = mlab.triangular_mesh(x, y, z, facesToTris(elementsInit), representation = 'surface', scalars = scals)
-            self.mPlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh', tube_radius=self.sf*0.1, color = (0,0,0))
-        else:
-            self.mPlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh', tube_radius=self.sf*2, scalars = scals)
+        scals = icdf(self.vmStress) ** 0.5 if hasattr(self, 'vmStress') else np.zeros(len(vsInit))
 
-        # deformed wireframe
+        if self.nDim == 2:
+            register_surface_mesh(
+                'init_surface',
+                vsInit,
+                facesToTris(elementsInit),
+                scalars=scals,
+            )
+            register_edge_wireframe(
+                'init_edges',
+                vsInit,
+                es,
+                radius=self.sf * 0.1,
+                color=(0, 0, 0),
+            )
+        else:
+            register_edge_wireframe(
+                'init_edges',
+                vsInit,
+                es,
+                radius=self.sf * 2,
+                scalars=scals,
+            )
+
         if showDeformed and hasattr(self, 'meshDeformed'):
             vsTrans = self.meshDeformed.doflocs.T if self.mType in ['tet', 'hex'] else pad2Dto3D(self.meshDeformed.doflocs.T)
-            xt,yt,zt = vsTrans.T
             if self.nDim == 2:
-                self.dPlot = mlab.triangular_mesh(xt, yt, zt, facesToTris(elementsInit), representation = 'surface', scalars = scals)
+                register_surface_mesh(
+                    'deformed_surface',
+                    vsTrans,
+                    facesToTris(elementsInit),
+                    scalars=scals,
+                )
             else:
-                self.dPlot = mlab.triangular_mesh(xt, yt, zt, eTris, representation = 'mesh', tube_radius = self.sf*2, scalars = scals)
-            
-        # verts
+                register_edge_wireframe(
+                    'deformed_edges',
+                    vsTrans,
+                    es,
+                    radius=self.sf * 2,
+                    scalars=scals,
+                )
+
         if showVerts:
-            s = np.ones_like(x)
-            self.vPlot = mlab.quiver3d(x, y, z, s, s, s, scalars = scals, scale_factor = 0.05, mode='sphere')
-            self.vPlot.glyph.color_mode = 'color_by_scalar'
-            self.vPlot.glyph.glyph_source.glyph_position = 'center'
+            register_point_markers('vertices', vsInit, scalars=scals, radius=self.sf * 0.05)
 
-        # labels
-        if showLabels: # very slow, impractical for large models
-            mlab.gcf().scene.disable_render = True # should speedup rendering but has no effect somehow
-            for vIdx, v in enumerate(vsInit):
-                mlab.text3d(v[0], v[1], v[2], str(vIdx), scale = (self.sf*10,self.sf*10,self.sf*10))
-            mlab.gcf().scene.disable_render = False
+        if showLabels:
+            print('vertex labels are disabled by default (very slow for large models)')
 
-        # deformation vectors
         if showVectors and hasattr(self, 'u'):
-            uVecs = pad2Dto3D(self.u.reshape(-1,self.nDim))
-            u,v,w = uVecs.T
-            s = norm(uVecs)
-            self.uPlot = mlab.quiver3d(x, y, z, u, v, w, scalars = s, scale_factor = 1, mode='arrow')
+            uVecs = pad2Dto3D(self.u.reshape(-1, self.nDim))
+            register_vector_field(
+                'displacement',
+                vsInit,
+                uVecs,
+                scalars=norm(uVecs),
+                length=1.0,
+            )
 
-        # stress field
         if showField and hasattr(self, 'pStress'):
-            x,y,z = np.repeat(vsInit.T, self.nDim, axis=1)
-            pStressScale = 1#np.clip(self.pStressE / np.percentile(self.pStressE, 99, axis=0), 0, 1).reshape(-1,3,1) ** 0.5
-            pStress = np.vstack(self.pStress * pStressScale)
-            u,v,w = pStress.T if self.mType in ['tet', 'hex'] else pad2Dto3D(pStress).T
-            scals = np.tile(np.arange(self.nDim)[::-1], len(vsInit))
-            self.sPlot = mlab.quiver3d(x, y, z, u, v, w, scalars = scals)
-            self.sPlot.glyph.color_mode = 'color_by_scalar'
-            self.sPlot.glyph.glyph_source.glyph_source.glyph_type = 'dash'
-            self.sPlot.glyph.glyph_source.glyph_position = 'center'
+            stress_origins = np.repeat(vsInit, self.nDim, axis=0)
+            pStress = np.vstack(self.pStress)
+            stress_vecs = pStress if self.mType in ['tet', 'hex'] else pad2Dto3D(pStress)
+            stress_scals = np.tile(np.arange(self.nDim)[::-1], len(vsInit))
+            register_vector_field(
+                'principal_stress',
+                stress_origins,
+                stress_vecs,
+                scalars=stress_scals,
+                radius=self.sf * 0.5,
+            )
 
     def showForces(self, showLabels = False):
+        if not viz_available():
+            print('PyVista, pyvistaqt, and PySide6 are required for visualization.')
+            return
 
         if self.mType in ['tri', 'quad']:
             elementsInit = self.meshInit.t.T
-            es = facesToEdges(elementsInit)        
+            es = facesToEdges(elementsInit)
         elif self.mType == 'tet':
             elementsInit = self.meshInit.t.T
             es = tetsToEdges(elementsInit)
         elif self.mType == 'hex':
             elementsInit = self.meshInit.t.T[:,[0,3,6,2,1,5,7,4]]
             es = hexasToEdges(elementsInit)
-        eTris = toEdgeTris(es)
 
         vsInit = pad2Dto3D(self.meshInit.doflocs.T) if self.nDim == 2 else self.meshInit.doflocs.T
-        x,y,z = vsInit.T
 
-        # edges
-        self.ePlot = mlab.triangular_mesh(x, y, z, eTris, representation = 'mesh', tube_radius=self.sf/5, color=(0,0,0))
+        register_edge_wireframe(
+            'boundary_edges',
+            vsInit,
+            es,
+            radius=self.sf / 5,
+            color=(0, 0, 0),
+        )
 
-        # labels
-        if showLabels: # very slow, impractical for large models
-            mlab.gcf().scene.disable_render = True # should speedup rendering but has no effect somehow
-            for vIdx, v in enumerate(vsInit):
-                if self.boundaryVertMask[vIdx]:
-                    mlab.text3d(v[0], v[1], v[2], str(vIdx), scale = (self.sf*2.5,self.sf*2.5,self.sf*2.5))
-            mlab.gcf().scene.disable_render = False
+        if showLabels:
+            print('vertex labels are disabled by default (very slow for large models)')
 
-        # vertices
-        scals = np.zeros_like(x)
+        scals = np.zeros(len(vsInit))
         scals[self.vIdxsFix] = 1
         scals[self.vIdxsFlx] = 2
         print('nFix: %d, nFlex: %d'%(len(self.vIdxsFix), len(self.vIdxsFlx)))
-        s = np.ones_like(x)
-        self.vPlot = mlab.quiver3d(x, y, z, s, s, s, scalars = scals, scale_factor = self.sf*2, mode='sphere')
-        self.vPlot.glyph.color_mode = 'color_by_scalar'
-        self.vPlot.glyph.glyph_source.glyph_position = 'center'
+        register_point_markers(
+            'boundary_vertices',
+            vsInit,
+            scalars=scals,
+            radius=self.sf * 2,
+        )
 
-        # applied forces
         if hasattr(self, 'f'):
-            x,y,z = vsInit[self.vIdxsFlx].T
-            fVecs = pad2Dto3D(self.f.reshape(-1,self.nDim)) if self.nDim == 2 else self.f.reshape(-1,self.nDim)
-            u,v,w = fVecs[self.vIdxsFlx].T
-            self.fPlot = mlab.quiver3d(x, y, z, u, v, w, scale_factor = self.sf*50, mode='arrow')
-            self.fPlot.glyph.glyph_source.glyph_position = 'tail'
+            fVecs = pad2Dto3D(self.f.reshape(-1, self.nDim)) if self.nDim == 2 else self.f.reshape(-1, self.nDim)
+            register_vector_field(
+                'applied_forces',
+                vsInit[self.vIdxsFlx],
+                fVecs[self.vIdxsFlx],
+                length=self.sf * 50,
+            )
 
     def exportToStress(self, fileName = None):
         fileName = self.getFileName(fileName).split('_')[0] + '.stress'

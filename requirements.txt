@@ -1,6 +1,6 @@
 scikit-fem
 meshio
-numpy==1.26.4
+numpy
 scipy
 libigl
 drbutil
@@ -8,7 +8,8 @@ drbutil
 cupy
 pypardiso
 embreex
-trimesh
 tqdm
-mayavi
-polyscope
+pyvista
+pyvistaqt
+PySide6
+rtree

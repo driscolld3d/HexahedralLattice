@@ -1,5 +1,10 @@
-from FemObject import *
-from CubeObject import *
+import builtins
+
+from drbutil import icdf
+from CubeObject import ConfigParams, CubeObject
+from FemObject import FemObject
+from interactiveViz import show_cube_visual
+from vizUtil import show_viz
 
 
 if __name__ == '__main__':
@@ -8,13 +13,14 @@ if __name__ == '__main__':
     alpha = 0.5
 
     # show intermediate results
-    showResults = False
+    showResults = True
 
     # also evaluate materialized tri/tet inputs
     evalInput =  False
 
     # examples included in the paper
-    objNames = ['cube', 'femur', 'fertility', 'kitten', 'spot', 'venus']
+    # objNames = ['cube', 'femur', 'fertility', 'kitten', 'spot', 'venus']
+    objNames = ['cube']
     #objNames = ['JEB', 'buddhaDown', 'buddhaBack', 'buddhaBelly']
 
     # uncomment to compute only 2D examples (quicker)
@@ -55,8 +61,7 @@ if __name__ == '__main__':
 
         # show deformation
         if showResults:
-            cVis = CubeVisual()
-            cVis.showPlot(cObj)
+            show_cube_visual(cObj)
 
         #cObj.loadState()
         cObj.fillGrid()
@@ -67,7 +72,7 @@ if __name__ == '__main__':
         if showResults:
             cObj.evalAlignment()
             cObj.show(False, False)
-            mlab.show()
+            show_viz(title='Lattice results')
 
         # export result lattice
         cObj.exportCellsToMesh()
@@ -93,7 +98,7 @@ if __name__ == '__main__':
                 mTag = 'w' if walled else 'b'
                 res.append([objName, fResObj.mTypeInit + '_' + mTag, useOpti, fResObj.nVerts, fResObj.nElems, fResObj.vol / fResObj.volInit, c1 / c0, SJs.mean(), SJs.min()])
 
-    with open(logDir + 'examples.log', 'w') as fh:
+    with open(builtins.logDir + 'examples.log', 'w') as fh:
         ln = ', '.join(['% 9s'%s for s in res[0]])
         print(ln)
         fh.write(ln+'\n')

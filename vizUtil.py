@@ -1,0 +1,242 @@
+import logging
+import sys
+
+import numpy as np
+
+from drbutil import pad2Dto3D
+
+try:
+    import pyvista  # noqa: F401
+except ImportError:
+    pyvistaFound = False
+else:
+    pyvistaFound = True
+
+try:
+    from PySide6.QtWidgets import QApplication  # noqa: F401
+    from pyvistaqt import QtInteractor  # noqa: F401
+except ImportError:
+    qtFound = False
+else:
+    qtFound = True
+
+logger = logging.getLogger(__name__)
+
+_session = None
+
+
+def viz_available():
+    return pyvistaFound and qtFound
+
+
+def _require_viz():
+    if not viz_available():
+        logger.warning('pyvista, pyvistaqt, and PySide6 are required for visualization')
+        return False
+    return True
+
+
+def _radius_to_line_width(radius):
+    if radius is None:
+        return 2
+    return max(1, int(radius * 5000))
+
+
+def _radius_to_point_size(radius):
+    if radius is None:
+        return 8
+    return max(4, int(radius * 5000))
+
+
+def edges_to_polydata(verts, edges):
+    import pyvista as pv
+
+    verts = np.asarray(verts, dtype=np.float64)
+    edges = np.asarray(edges, dtype=np.int64)
+    if len(edges) == 0:
+        return pv.PolyData(verts)
+    lines = np.hstack([np.full((len(edges), 1), 2, dtype=np.int64), edges]).ravel()
+    return pv.PolyData(verts, lines=lines)
+
+
+def faces_to_surface(verts, faces, scalars=None):
+    import pyvista as pv
+
+    verts = pad2Dto3D(verts) if verts.shape[1] == 2 else np.asarray(verts, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
+    if faces.ndim == 2:
+        faces = np.hstack([np.full((len(faces), 1), faces.shape[1]), faces]).ravel()
+    mesh = pv.PolyData(verts, faces)
+    if scalars is not None:
+        mesh['scalars'] = scalars
+    return mesh
+
+
+def vector_segments(origins, vectors):
+    import pyvista as pv
+
+    origins = pad2Dto3D(origins) if np.asarray(origins).shape[1] == 2 else np.asarray(origins, dtype=np.float64)
+    vectors = pad2Dto3D(vectors) if np.asarray(vectors).shape[1] == 2 else np.asarray(vectors, dtype=np.float64)
+    n = len(origins)
+    points = np.vstack([origins, origins + vectors])
+    lines = np.hstack([[2, i, i + n] for i in range(n)]).astype(np.int64)
+    return pv.PolyData(points, lines=lines)
+
+
+def volume_mesh(verts, cells, cell_type):
+    import pyvista as pv
+
+    verts = np.asarray(verts, dtype=np.float64)
+    cells = np.asarray(cells, dtype=np.int64)
+    n_cells = len(cells)
+    n_pts = cells.shape[1]
+    vtk_cells = np.hstack([np.full((n_cells, 1), n_pts, dtype=np.int64), cells]).ravel()
+    cell_types = np.full(n_cells, cell_type, dtype=np.uint8)
+    return pv.UnstructuredGrid(vtk_cells, cell_types, verts)
+
+
+class VizSession:
+    def __init__(self):
+        self._items = []
+
+    def clear(self):
+        self._items = []
+
+    def add_mesh(self, mesh, **kwargs):
+        self._items.append((mesh, kwargs))
+
+    def show(self, title='Visualization', block=True):
+        if not _require_viz() or not self._items:
+            return None, None
+
+        from PySide6.QtWidgets import QApplication, QMainWindow, QVBoxLayout, QWidget
+        from pyvistaqt import QtInteractor
+
+        app = QApplication.instance() or QApplication(sys.argv)
+        window = QMainWindow()
+        window.setWindowTitle(title)
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        window.setCentralWidget(central)
+        plotter = QtInteractor(central)
+        layout.addWidget(plotter.interactor, stretch=1)
+
+        for mesh, kwargs in self._items:
+            plotter.add_mesh(mesh, **kwargs)
+
+        window.resize(1200, 900)
+        window.show()
+        if block:
+            app.exec()
+        return window, plotter
+
+
+def get_session():
+    global _session
+    if _session is None:
+        _session = VizSession()
+    return _session
+
+
+def reset_session():
+    get_session().clear()
+
+
+def register_edge_wireframe(name, verts, edges, radius=None, color=None, scalars=None, enabled=True):
+    if not enabled or not _require_viz():
+        return None
+
+    mesh = edges_to_polydata(verts, edges)
+    kwargs = {'name': name, 'color': color, 'line_width': _radius_to_line_width(radius)}
+    if scalars is not None:
+        mesh['scalars'] = scalars
+        kwargs['scalars'] = 'scalars'
+        kwargs['cmap'] = 'viridis'
+    get_session().add_mesh(mesh, **kwargs)
+    return name
+
+
+def register_surface_mesh(name, verts, faces, scalars=None, enabled=True):
+    if not enabled or not _require_viz():
+        return None
+
+    mesh = faces_to_surface(verts, faces, scalars=scalars)
+    kwargs = {'name': name}
+    if scalars is not None:
+        kwargs['scalars'] = 'scalars'
+        kwargs['cmap'] = 'viridis'
+    get_session().add_mesh(mesh, **kwargs)
+    return name
+
+
+def register_point_markers(name, verts, scalars=None, radius=0.01, color=None, enabled=True):
+    if not enabled or not _require_viz():
+        return None
+
+    import pyvista as pv
+
+    verts = pad2Dto3D(verts) if np.asarray(verts).shape[1] == 2 else np.asarray(verts, dtype=np.float64)
+    mesh = pv.PolyData(verts)
+    kwargs = {
+        'name': name,
+        'color': color,
+        'render_points_as_spheres': True,
+        'point_size': _radius_to_point_size(radius),
+    }
+    if scalars is not None:
+        mesh['scalars'] = scalars
+        kwargs['scalars'] = 'scalars'
+        kwargs['cmap'] = 'Set1'
+    get_session().add_mesh(mesh, **kwargs)
+    return name
+
+
+def register_vector_field(
+    name,
+    origins,
+    vectors,
+    scalars=None,
+    radius=0.005,
+    length=1.0,
+    color=None,
+    enabled=True,
+):
+    if not enabled or not _require_viz():
+        return None
+
+    vectors = np.asarray(vectors, dtype=np.float64) * length
+    mesh = vector_segments(origins, vectors)
+    kwargs = {'name': name, 'color': color, 'line_width': _radius_to_line_width(radius)}
+    if scalars is not None:
+        scalars = np.asarray(scalars)
+        if len(scalars) == len(origins):
+            scalars = np.repeat(scalars, 2)
+        mesh.point_data['scalars'] = scalars
+        kwargs['scalars'] = 'scalars'
+        kwargs['cmap'] = 'Set1'
+    get_session().add_mesh(mesh, **kwargs)
+    return name
+
+
+def register_volume_mesh(name, verts, cells, cell_type, scalars=None, scalar_name='scalars', opacity=0.85, enabled=True):
+    if not enabled or not _require_viz():
+        return None
+
+    mesh = volume_mesh(verts, cells, cell_type)
+    kwargs = {'name': name, 'opacity': opacity, 'show_edges': True}
+    if scalars is not None:
+        mesh[scalar_name] = scalars
+        kwargs['scalars'] = scalar_name
+        kwargs['cmap'] = 'viridis'
+    get_session().add_mesh(mesh, **kwargs)
+    return name
+
+
+def show_viz(title='Visualization', block=True, reset=True):
+    if not viz_available():
+        return None
+    session = get_session()
+    result = session.show(title=title, block=block)
+    if reset:
+        session.clear()
+    return result
