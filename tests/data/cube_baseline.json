@@ -1,0 +1,11 @@
+{
+  "nVerts": 1823,
+  "nCells": 1461,
+  "vol_ratio": 0.979791,
+  "compliance_beam_tau": 3.000312,
+  "compliance_wall_tau": 2.532421,
+  "compliance_beam_tau_star": 2.586126,
+  "compliance_wall_tau_star": 2.186797,
+  "msj_min": 0.025713,
+  "asj_mean": 0.894723
+}

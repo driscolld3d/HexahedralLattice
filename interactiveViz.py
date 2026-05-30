@@ -51,6 +51,9 @@ def _compute_bbox_verts(c_obj, c_verts):
 
 if viz_available():
 
+    def _actor_mesh(actor):
+        return actor.mapper.dataset
+
     class CubeVisualWindow(QMainWindow):
         def __init__(self, c_obj):
             super().__init__()
@@ -145,16 +148,18 @@ if viz_available():
                     line_width=3,
                 )
             else:
-                self._actors['deformed'].points = c_verts
-                self._actors['bbox'].points = box_verts
+                _actor_mesh(self._actors['deformed']).points = c_verts
+                _actor_mesh(self._actors['bbox']).points = box_verts
                 stress_origins = np.repeat(c_verts, self.c_obj.nDim, axis=0)
                 stress_mesh = vector_segments(stress_origins, r_dirs)
-                self._actors['stress'].points = stress_mesh.points
-                self._actors['stress'].lines = stress_mesh.lines
-                self._actors['heat'].points = c_verts
-                self._actors['heat']['scalars'] = heat_scals
+                stress_actor_mesh = _actor_mesh(self._actors['stress'])
+                stress_actor_mesh.points = stress_mesh.points
+                stress_actor_mesh.lines = stress_mesh.lines
+                heat_mesh = _actor_mesh(self._actors['heat'])
+                heat_mesh.points = c_verts
+                heat_mesh['scalars'] = heat_scals
                 if hasattr(self.c_obj, 'aIdxs'):
-                    self._actors['anchors'].points = c_verts[self.c_obj.aIdxs]
+                    _actor_mesh(self._actors['anchors']).points = c_verts[self.c_obj.aIdxs]
 
             self.plotter.render()
 
@@ -215,7 +220,7 @@ if viz_available():
                     line_width=4,
                 )
             else:
-                self._actors['deformed'].points = d_verts
+                _actor_mesh(self._actors['deformed']).points = d_verts
 
             self.plotter.render()
 

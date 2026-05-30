@@ -18,6 +18,7 @@ try:
         hexaToTetras,
         igl,
         norm,
+        normVec,
         normZeroToOne,
         np,
         pad2Dto3D,
@@ -418,3 +419,68 @@ def computeBarycentricWeights(verts, tVerts, nDim, innerOnly = False, hullTolera
             bWeights[vIdx] = bCoords[tIdx].get() if cupyFound else bCoords[tIdx]
 
     return bWeights, tIdxs
+
+
+def computeVertexAlignmentError(vIdx, vert, gVertz, gStress, gEdges):
+    nEdges = gEdges[np.any(gEdges == vIdx, axis=1)]
+    neighborIdxs = nEdges[nEdges != vIdx]
+    if len(neighborIdxs) == 0:
+        return 0.0
+    nDirs = normVec(gVertz[neighborIdxs] - vert)
+    dots = np.abs(np.dot(gStress[vIdx], nDirs.T))
+    return np.arccos(np.clip(dots, 0, 1).max(axis=0)).mean()
+
+
+def _laplacian_position(vIdx, gVertz, gEdges):
+    nEdges = gEdges[np.any(gEdges == vIdx, axis=1)]
+    nIdxs = np.unique(nEdges[nEdges != vIdx])
+    return gVertz[nIdxs].mean(axis=0)
+
+
+def scoreQualityCandidate(vIdx, candidatePos, cells, gVertz, gStress, gEdges, alignWeight=0.5, regularityWeight=0.25):
+    tVts = gVertz.copy()
+    tVts[vIdx] = candidatePos
+    nCells = ringNeighborElements(cells, [vIdx])
+    msj_norm = float(np.clip(computeJacobians(tVts[nCells], True).min(), 0, 1))
+
+    align_err = computeVertexAlignmentError(vIdx, candidatePos, tVts, gStress, gEdges)
+    align_norm = 1.0 - float(np.clip(align_err / (np.pi / 2), 0, 1))
+
+    nEdges = gEdges[np.any(gEdges == vIdx, axis=1)]
+    nIdxs = np.unique(nEdges[nEdges != vIdx])
+    lengths = norm(gVertz[nIdxs] - candidatePos)
+    reg_norm = 1.0 / (1.0 + lengths.var()) if len(lengths) > 1 else 1.0
+
+    w = alignWeight
+    return (1 - w) * msj_norm + w * align_norm + regularityWeight * reg_norm
+
+
+def refineVertexEnergy(vIdx, gVertz, cells, gStress, gEdges, alignWeight=0.5, regularityWeight=0.25, bounds=None):
+    if not scipyFound:
+        return gVertz[vIdx]
+
+    nCells = ringNeighborElements(cells, [vIdx])
+    x0 = gVertz[vIdx].astype(np.float64)
+    x_lap = _laplacian_position(vIdx, gVertz, gEdges)
+
+    w_align = alignWeight
+    w_msj = (1 - alignWeight) * (1 - regularityWeight)
+    w_reg = (1 - alignWeight) * regularityWeight
+
+    def energy(x):
+        tVts = gVertz.copy()
+        tVts[vIdx] = x
+        msjs = computeJacobians(tVts[nCells], True)
+        e_msj = w_msj * np.sum((1 - msjs) ** 2)
+        e_reg = w_reg * np.sum((x - x_lap) ** 2)
+        e_align = w_align * computeVertexAlignmentError(vIdx, x, tVts, gStress, gEdges) ** 2
+        return e_msj + e_reg + e_align
+
+    if bounds is None:
+        nIdxs = np.unique(gEdges[np.any(gEdges == vIdx, axis=1)].ravel())
+        nIdxs = nIdxs[nIdxs != vIdx]
+        pts = gVertz[nIdxs]
+        bounds = list(zip(pts.min(axis=0), pts.max(axis=0)))
+
+    res = scipy.optimize.minimize(energy, x0, method='L-BFGS-B', bounds=bounds)
+    return res.x.astype(gVertz.dtype)

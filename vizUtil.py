@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 
 import numpy as np
@@ -27,6 +28,10 @@ _session = None
 
 def viz_available():
     return pyvistaFound and qtFound
+
+
+def pyvista_available():
+    return pyvistaFound
 
 
 def _require_viz():
@@ -240,3 +245,38 @@ def show_viz(title='Visualization', block=True, reset=True):
     if reset:
         session.clear()
     return result
+
+
+VTK_HEXAHEDRON = 12
+
+
+def save_vtk(mesh, file_path):
+    if not pyvista_available():
+        raise RuntimeError('pyvista is required for VTK export')
+    os.makedirs(os.path.dirname(file_path) or '.', exist_ok=True)
+    mesh.save(file_path)
+
+
+def save_edge_scalars_vtk(verts, edges, point_scalars, path, scalar_name='alignment_deg'):
+    mesh = edges_to_polydata(verts, edges)
+    mesh[scalar_name] = np.asarray(point_scalars, dtype=np.float64)
+    save_vtk(mesh, path)
+
+
+def save_hex_quality_vtk(verts, cells, cell_scalars, path, scalar_name='msj'):
+    mesh = volume_mesh(verts, cells, VTK_HEXAHEDRON)
+    mesh.cell_data[scalar_name] = np.asarray(cell_scalars, dtype=np.float64)
+    save_vtk(mesh, path)
+
+
+def save_vector_field_vtk(origins, vectors, path, scalar_name='stress_component', component_scalars=None):
+    vectors = np.asarray(vectors, dtype=np.float64)
+    origins = pad2Dto3D(origins) if np.asarray(origins).shape[1] == 2 else np.asarray(origins, dtype=np.float64)
+    vectors = pad2Dto3D(vectors) if vectors.shape[1] == 2 else vectors
+    mesh = vector_segments(origins, vectors)
+    scalars = component_scalars if component_scalars is not None else np.repeat(np.arange(len(origins)), 2)
+    scalars = np.asarray(scalars)
+    if len(scalars) == len(origins):
+        scalars = np.repeat(scalars, 2)
+    mesh.point_data[scalar_name] = scalars
+    save_vtk(mesh, path)

@@ -1,4 +1,6 @@
 import builtins
+import configparser
+import json
 import os
 import sys
 from timeit import default_timer as time
@@ -44,6 +46,7 @@ from drbutil import (
     pathToEdges,
     quadsToTris,
     reIndexIndices,
+    ringNeighborElements,
     rotateAsToB,
     tetraToFaces,
     tetrasToFaces,
@@ -60,9 +63,18 @@ from femUtil import (
     igl,
     lassoShrink,
     pypardisoFound,
+    refineVertexEnergy,
+    scoreQualityCandidate,
 )
 from PadObject import PadObject
-from vizUtil import register_edge_wireframe, register_vector_field, show_viz, viz_available
+from vizUtil import (
+    pyvista_available,
+    register_edge_wireframe,
+    register_vector_field,
+    save_hex_quality_vtk,
+    save_vector_field_vtk,
+    viz_available,
+)
 
 cubeVerts = builtins.cubeVerts
 sixCubeFaces = builtins.sixCubeFaces
@@ -98,85 +110,127 @@ mKernels = {2: qKernels, 3: hKernels}
 
 
 class ConfigParams:
+    _SECTION = 'config'
+    _REQUIRED = object()
 
-    def __init__(self, objName, pLambda, lambdaRamp, autoScale, optiAlign, useNormals, stressWeighted, useConstraints, maxIters, stopDelta, gridRes, finalLayer, useProjection, useTransform, hullTolerance, hullSmoothing, autoSave = True):
-        self.objName = os.path.basename(objName).split('.')[0]
-        self.fileName = 'data/%s.stress'%self.objName
-        
-        self.pLambda = pLambda
-        self.lambdaRamp = lambdaRamp
+    _FIELDS = (
+        ('objName', str, _REQUIRED),
+        ('pLambda', float, _REQUIRED),
+        ('lambdaRamp', int, _REQUIRED),
+        ('autoScale', bool, _REQUIRED),
+        ('optiAlign', 'opti_align', _REQUIRED),
+        ('useNormals', bool, _REQUIRED),
+        ('stressWeighted', bool, _REQUIRED),
+        ('useConstraints', bool, _REQUIRED),
+        ('maxIters', int, _REQUIRED),
+        ('stopDelta', float, _REQUIRED),
+        ('gridRes', int, _REQUIRED),
+        ('finalLayer', bool, _REQUIRED),
+        ('useProjection', bool, _REQUIRED),
+        ('useTransform', bool, _REQUIRED),
+        ('hullTolerance', bool, _REQUIRED),
+        ('hullSmoothing', 'hull_smoothing', _REQUIRED),
+        ('qualityOpt', bool, False),
+        ('alignStrength', float, 0.5),
+        ('qualityTarget', float, None),
+        ('qualityRefineIters', int, 20),
+        ('regularityWeight', float, 0.25),
+        ('alignStressWeighted', bool, True),
+        ('alignStressPower', float, 0.5),
+        ('alignSingularityReduction', bool, True),
+        ('singularityRatio', float, 0.15),
+        ('alignWeightMin', float, 0.0),
+    )
+    _FIELD_NAMES = [name for name, _, _ in _FIELDS]
+
+    def __init__(self, autoSave=True, **kwargs):
+        for name, kind, default in self._FIELDS:
+            if name in kwargs:
+                value = kwargs[name]
+            elif default is self._REQUIRED:
+                raise TypeError('Missing required config parameter: %s' % name)
+            elif name == 'qualityTarget':
+                hullSmoothing = kwargs.get('hullSmoothing')
+                value = hullSmoothing if isinstance(hullSmoothing, float) else 0.35
+            else:
+                value = default
+            setattr(self, name, value)
+
+        self.objName = os.path.basename(self.objName).split('.')[0]
+        self.fileName = 'data/%s.stress' % self.objName
+
         if self.lambdaRamp:
-            self.lambdaFun = lambda i: (i/self.lambdaRamp if i < self.lambdaRamp else 1) * self.pLambda
+            self.lambdaFun = lambda i: (i / self.lambdaRamp if i < self.lambdaRamp else 1) * self.pLambda
         else:
             self.lambdaFun = lambda i: self.pLambda
-
-        self.autoScale = autoScale
-        self.optiAlign = optiAlign
-        self.useNormals = useNormals
-        self.stressWeighted = stressWeighted
-        self.useConstraints = useConstraints
-        self.maxIters = maxIters
-        self.stopDelta = stopDelta
-
-        self.gridRes = gridRes
-        self.finalLayer = finalLayer
-        self.useProjection = useProjection
-        self.useTransform = useTransform
-        self.hullTolerance = hullTolerance
-        self.hullSmoothing = hullSmoothing
 
         self.reset()
         if autoSave:
             self.save()
 
+    @staticmethod
+    def _make_parser():
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.optionxform = str
+        return parser
+
+    @classmethod
+    def _parse_value(cls, kind, raw):
+        raw = raw.strip()
+        if kind is bool:
+            return raw.lower() in ('true', '1', 'yes')
+        if kind is int:
+            return int(float(raw))
+        if kind is float:
+            return float(raw)
+        if kind is str:
+            return raw
+        if kind == 'opti_align':
+            lower = raw.lower()
+            if lower == 'false':
+                return False
+            if lower == 'true':
+                return True
+            return [float(x) for x in raw.split(',')]
+        if kind == 'hull_smoothing':
+            lower = raw.lower()
+            if lower == 'false':
+                return False
+            if lower == 'true':
+                return True
+            return float(raw)
+        raise ValueError('Unknown config field type: %s' % kind)
+
+    @staticmethod
+    def _format_value(value):
+        if isinstance(value, bool):
+            return str(value)
+        if isinstance(value, list):
+            return ','.join('%g' % x for x in value)
+        return str(value)
+
+    @classmethod
+    def _values_from_parser(cls, parser):
+        section = cls._SECTION
+        kwargs = {
+            name: cls._parse_value(kind, parser.get(section, name))
+            for name, kind, default in cls._FIELDS
+            if parser.has_option(section, name)
+        }
+        if 'qualityTarget' not in kwargs:
+            hullSmoothing = kwargs.get('hullSmoothing')
+            if hullSmoothing is not None:
+                kwargs['qualityTarget'] = hullSmoothing if isinstance(hullSmoothing, float) else 0.35
+        return kwargs
+
     @classmethod
     def fromFile(cls, fileName):
-        lines = np.loadtxt(fileName, str)
-        for line in lines:
-            if 'objName' in line[0]:
-                fileName = 'data/%s.stress'%line[1]
-            if 'pLambda' in line[0]:
-                pLambda = float(line[1])
-            if 'lambdaRamp' in line[0]:
-                lambdaRamp = int(line[1])
-            if 'autoScale' in line[0]:
-                autoScale = 'True' in line[1]
-            if 'optiAlign' in line[0]:
-                if 'False' in line[1]:
-                    optiAlign = False
-                elif 'True' in line[1]:
-                    optiAlign = True
-                else:
-                    optiAlign = list(map(float, line[1].split(',')))
-            if 'useNormals' in line[0]:
-                useNormals = 'True' in line[1]
-            if 'stressWeighted' in line[0]:
-                stressWeighted = 'True' in line[1]
-            if 'useConstraints' in line[0]:
-                useConstraints = 'True' in line[1]
-            if 'maxIters' in line[0]:
-                maxIters = int(line[1])
-            if 'stopDelta' in line[0]:
-                stopDelta = float(line[1])
-            if 'gridRes' in line[0]:
-                gridRes = int(line[1])
-            if 'finalLayer' in line[0]:
-                finalLayer = 'True' in line[1]
-            if 'useProjection' in line[0]:
-                useProjection = 'True' in line[1]
-            if 'useTransform' in line[0]:
-                useTransform = 'True' in line[1]
-            if 'hullTolerance' in line[0]:
-                hullTolerance = 'True' in line[1]
-            if 'hullSmoothing' in line[0]:
-                if 'False' in line[1]:
-                    hullSmoothing = False
-                elif 'True' in line[1]:
-                    hullSmoothing = True
-                else:
-                    hullSmoothing = float(line[1])
+        parser = cls._make_parser()
+        parser.read(fileName)
+        if not parser.has_section(cls._SECTION):
+            raise configparser.NoSectionError(cls._SECTION)
+        return cls(autoSave=False, **cls._values_from_parser(parser))
 
-        return cls(fileName, pLambda, lambdaRamp, autoScale, optiAlign, useNormals, stressWeighted, useConstraints, maxIters, stopDelta, gridRes, finalLayer, useProjection, useTransform, hullTolerance, hullSmoothing, False)
 
     def reset(self):
         self.rhoInit = 1e-3
@@ -187,26 +241,13 @@ class ConfigParams:
         self.maxIterADMM = 500
 
     def save(self):
-        with open('data/%s.cfg'%self.objName, 'w') as fh:
-            fh.write('objName:\t\t%s\n'%self.objName)
-            fh.write('pLambda:\t\t%d\n'%self.pLambda)
-            fh.write('lambdaRamp:\t\t%d\n'%self.lambdaRamp)
-            fh.write('autoScale:\t\t%s\n'%self.autoScale)
-            if type(self.optiAlign) == bool:
-                fh.write('optiAlign:\t\t%s\n'%self.optiAlign)
-            else:
-                fh.write('optiAlign:\t\t'+(','.join(['%g']*len(self.optiAlign)))%tuple(self.optiAlign)+'\n')
-            fh.write('useNormals:\t\t%s\n'%self.useNormals)
-            fh.write('stressWeighted:\t%s\n'%self.stressWeighted)
-            fh.write('useConstraints:\t%s\n'%self.useConstraints)
-            fh.write('maxIters:\t\t%d\n'%self.maxIters)
-            fh.write('stopDelta:\t\t%g\n'%self.stopDelta)
-            fh.write('gridRes:\t\t%d\n'%self.gridRes)
-            fh.write('finalLayer:\t\t%s\n'%self.finalLayer)
-            fh.write('useProjection:\t%s\n'%self.useProjection)
-            fh.write('useTransform:\t%s\n'%self.useTransform)
-            fh.write('hullTolerance:\t%s\n'%self.hullTolerance)
-            fh.write('hullSmoothing:\t%s\n'%self.hullSmoothing)
+        parser = self._make_parser()
+        parser[self._SECTION] = {
+            name: self._format_value(getattr(self, name))
+            for name in self._FIELD_NAMES
+        }
+        with open('data/%s.cfg' % self.objName, 'w') as fh:
+            parser.write(fh)
 
 
 class CubeObject:
@@ -274,7 +315,7 @@ class CubeObject:
         # orient object
         self.MinitRot = np.eye(self.nDim)
         if self.cfgParams.optiAlign:
-            if type(self.cfgParams.optiAlign) == list:
+            if type(self.cfgParams.optiAlign) is list:
                 self.MinitRot = Mr2D(np.pi * self.cfgParams.optiAlign[0]) if self.nDim == 2 else Mr3D(np.pi * self.cfgParams.optiAlign[0], np.pi * self.cfgParams.optiAlign[1], np.pi * self.cfgParams.optiAlign[2])
             else:
                 w = self.pStressE.sum(axis=1).reshape(-1,1,1) #* 0 + 1
@@ -742,21 +783,19 @@ class CubeObject:
 
     def smoothenHull(self):
         es = facesToEdges(self.cells) if self.nDim == 2 else hexasToEdges(self.cells)
-        newVertPozs = np.zeros((len(self.innerHullVertIdxs), self.nDim), np.float32)
-        newVertPoss = np.zeros((len(self.innerHullVertIdxs), self.nDim), np.float32)
-
         cells = self.cells if self.nDim == 2 else hexOrderBT2Dg(self.cells)
+        target = 0.01 if type(self.cfgParams.hullSmoothing) is bool else self.cfgParams.hullSmoothing
         for k in range(30):
             SJs = computeJacobians(self.gVertz[cells], True)
-            sjMask = SJs < (0.01 if type(self.cfgParams.hullSmoothing) is bool else self.cfgParams.hullSmoothing)
+            sjMask = SJs < target
 
             print('MSJ:', SJs.min(), sjMask.sum(), len(sjMask))
             if not np.any(sjMask):
                 break
-                
+
             vIdxs = cells[sjMask]
             vIdxz = np.unique(np.concatenate([es[np.any(es == vIdx, axis=1)].ravel() for vIdx in vIdxs]))
-            
+
             newVertPozs = np.zeros((len(vIdxz), self.nDim), np.float32)
             newVertPoss = np.zeros((len(vIdxz), self.nDim), np.float32)
             for i, vIdx in enumerate(vIdxz):
@@ -771,18 +810,17 @@ class CubeObject:
                     optiPt = self.gVertz[nIdxs].mean(axis=0)
                 newVertPozs[i] = np.dot(ws, [optiPt, self.gVertz[vIdx]])
                 newVertPoss[i] = self.gVerts[nIdxs].mean(axis=0)
-            
+
             self.gVertz[vIdxz] = newVertPozs
             self.gVerts[vIdxz] = newVertPoss
 
-            # reproject outer hull
-            tVerts, tElems, qVerts, qElems = self.computeHulls(False, updateHullIdxs = False)
+            tVerts, tElems, qVerts, qElems = self.computeHulls(False, updateHullIdxs=False)
             pVerts = PadObject.getDeformedVerts(tVerts, tElems, qVerts, qElems, 0.1, self.nDim < 3)
 
             hMsk = np.bool_([hvi in vIdxz for hvi in self.hullVertIdxs])
             self.gVertz[self.hullVertIdxs[hMsk]] = pVerts[hMsk]
         else:
-            print('Untangling failed, MSJ:', SJs.min())    
+            print('Untangling failed, MSJ:', SJs.min())
 
     def evalScaledJacobians(self):
         if not hasattr(self, 'cells'):
@@ -792,33 +830,275 @@ class CubeObject:
         self.SJs = computeJacobians(self.gVertz[cells], True)
         return self.SJs
 
-    def evalAlignment(self):
+    def precomputeGridStress(self):
         self.gStress = np.zeros((len(self.gVertz), self.nDim, self.nDim), np.float32)
         self.gStressE = np.zeros((len(self.gVertz), self.nDim), np.float32)
 
-        sMats = (self.sMats[self.ts[self.gVertTIdxs]] * self.bWeights.reshape(-1,self.nDim+1,1,1)).sum(axis=1)
+        sMats = (self.sMats[self.ts[self.gVertTIdxs]] * self.bWeights.reshape(-1, self.nDim + 1, 1, 1)).sum(axis=1)
 
         for gIdx in range(len(self.gVertz)):
             self.gStress[gIdx], self.gStressE[gIdx] = computePrincipalStress(sMats[gIdx])
 
         if not self.isRestored:
             self.gStress = innerNxM(self.gStress, [self.MinitRot])
-       
+
+        self.computeAlignWeights()
+
+    def computeAlignWeights(self):
+        cfg = self.cfgParams
+        base = cfg.alignStrength
+        nVerts = len(self.gVertz)
+
+        if cfg.alignStressWeighted and hasattr(self, 'vmStrezz'):
+            vm = self.vmStrezz.astype(np.float64)
+            vm_max = vm.max()
+            stressFactor = (vm / vm_max) ** cfg.alignStressPower if vm_max > 0 else np.ones(nVerts)
+        else:
+            stressFactor = np.ones(nVerts, np.float64)
+
+        if cfg.alignSingularityReduction and hasattr(self, 'gStressE'):
+            eps = 1e-12
+            e1, e2 = self.gStressE[:, 0], self.gStressE[:, 1]
+            sep12 = (e1 - e2) / (np.abs(e1) + eps)
+            singularityFactor = np.clip(sep12 / cfg.singularityRatio, 0, 1)
+            if self.nDim == 3:
+                e3 = self.gStressE[:, 2]
+                sep23 = (e2 - e3) / (np.abs(e1) + eps)
+                singularityFactor *= np.clip(sep23 / cfg.singularityRatio, 0, 1)
+        else:
+            singularityFactor = np.ones(nVerts, np.float64)
+
+        self.alignWeight = np.clip(
+            base * stressFactor * singularityFactor,
+            cfg.alignWeightMin,
+            1.0,
+        ).astype(np.float32)
+        return self.alignWeight
+
+    def _qualityCellsAndEdges(self):
+        cells = self.cells if self.nDim == 2 else hexOrderBT2Dg(self.cells)
+        gEdges = facesToEdges(self.cells) if self.nDim == 2 else hexasToEdges(self.cells)
+        return cells, gEdges
+
+    def _reprojectHullVertices(self, moved_vIdxs=None):
+        if self.nDim == 2:
+            tVerts, tElems, qVerts, qElems = self.computeHulls(False, updateHullIdxs=False)
+        else:
+            tVerts, tElems, qVerts, qElems = self.computeHulls(False, updateHullIdxs=False)
+        pVerts = PadObject.getDeformedVerts(tVerts, tElems, qVerts, qElems, 0.1, self.nDim < 3)
+
+        if moved_vIdxs is not None:
+            moved_set = set(np.asarray(moved_vIdxs).ravel().tolist())
+            hMsk = np.bool_([hvi in moved_set for hvi in self.hullVertIdxs])
+        else:
+            hMsk = np.ones(len(self.hullVertIdxs), np.bool_)
+
+        self.gVertz[self.hullVertIdxs[hMsk]] = pVerts[hMsk]
+
+    def _phase1Untangle(self, target, max_iters=30, align_weights=None, opti_after=2):
+        cells, gEdges = self._qualityCellsAndEdges()
+        if align_weights is None:
+            align_weights = getattr(self, 'alignWeight', None)
+        if align_weights is None:
+            align_weights = np.zeros(len(self.gVertz), np.float32)
+
+        for k in range(max_iters):
+            SJs = computeJacobians(self.gVertz[cells], True)
+            sjMask = SJs < target
+            print('Phase 1 iter %d: MSJ min=%.6f, below target: %d/%d' % (k, SJs.min(), sjMask.sum(), len(SJs)))
+            if not np.any(sjMask):
+                break
+
+            vIdxz = np.unique(cells[sjMask].ravel())
+            for vIdx in vIdxz:
+                nEdges = gEdges[np.any(gEdges == vIdx, axis=1)]
+                nIdxs = np.unique(nEdges[nEdges != vIdx])
+                lap = self.gVertz[nIdxs].mean(axis=0)
+
+                candidates = [lap, 0.75 * lap + 0.25 * self.gVertz[vIdx]]
+                if k >= opti_after:
+                    candidates.append(computeOptiPoint(vIdx, cells, self.gVertz))
+                    if hasattr(self, 'gStress'):
+                        edge_scale = norm(self.gVertz[nIdxs] - self.gVertz[vIdx]).mean()
+                        if edge_scale > 0:
+                            step = 0.05 * edge_scale
+                            for d in range(self.nDim):
+                                stress_dir = self.gStress[vIdx][d]
+                                if norm(stress_dir) > 1e-12:
+                                    direction = normVec(stress_dir)
+                                    candidates.append(self.gVertz[vIdx] + step * direction)
+                                    candidates.append(self.gVertz[vIdx] - step * direction)
+
+                w = float(align_weights[vIdx])
+                best_pos = self.gVertz[vIdx]
+                best_score = -np.inf
+                for cand in candidates:
+                    score = scoreQualityCandidate(
+                        vIdx,
+                        cand,
+                        cells,
+                        self.gVertz,
+                        self.gStress if hasattr(self, 'gStress') else np.zeros((len(self.gVertz), self.nDim, self.nDim)),
+                        gEdges,
+                        alignWeight=w,
+                        regularityWeight=self.cfgParams.regularityWeight,
+                    )
+                    if score > best_score:
+                        best_score = score
+                        best_pos = cand
+
+                self.gVertz[vIdx] = best_pos
+                self.gVerts[vIdx] = self.gVerts[nIdxs].mean(axis=0)
+
+            self._reprojectHullVertices(vIdxz)
+        else:
+            print('Phase 1: untangling incomplete, MSJ min=%.6f' % SJs.min())
+
+        return SJs
+
+    def _phase2Refine(self, target, refine_iters=20, margin=0.05):
+        cells, gEdges = self._qualityCellsAndEdges()
+        align_weights = getattr(self, 'alignWeight', None)
+        if align_weights is None:
+            align_weights = np.full(len(self.gVertz), self.cfgParams.alignStrength, np.float32)
+
+        for sweep in range(refine_iters):
+            SJs = computeJacobians(self.gVertz[cells], True)
+            prev_min = float(SJs.min())
+            badCells = SJs < (target + margin)
+            if not np.any(badCells):
+                print('Phase 2 sweep %d: all cells above target, stopping.' % sweep)
+                break
+
+            vIdxs = np.unique(cells[badCells].ravel())
+            for vIdx in vIdxs:
+                nCells = ringNeighborElements(cells, [vIdx])
+                old_min = float(computeJacobians(self.gVertz[nCells], True).min())
+                new_pos = refineVertexEnergy(
+                    vIdx,
+                    self.gVertz,
+                    cells,
+                    self.gStress if hasattr(self, 'gStress') else np.zeros((len(self.gVertz), self.nDim, self.nDim)),
+                    gEdges,
+                    alignWeight=float(align_weights[vIdx]),
+                    regularityWeight=self.cfgParams.regularityWeight,
+                )
+                tVts = self.gVertz.copy()
+                tVts[vIdx] = new_pos
+                new_min = float(computeJacobians(tVts[nCells], True).min())
+                if new_min >= max(old_min, target * 0.5):
+                    self.gVertz[vIdx] = new_pos
+
+            self._reprojectHullVertices(vIdxs)
+            new_min = float(computeJacobians(self.gVertz[cells], True).min())
+            print('Phase 2 sweep %d: MSJ min=%.6f' % (sweep, new_min))
+            if new_min - prev_min < 1e-4:
+                break
+
+    def optimizeElementQuality(self):
+        if not hasattr(self, 'gStress'):
+            self.precomputeGridStress()
+        elif not hasattr(self, 'alignWeight'):
+            self.computeAlignWeights()
+
+        target = self.cfgParams.qualityTarget
+        print('Optimizing element quality (target MSJ=%.3f, alignStrength=%.2f).' % (target, self.cfgParams.alignStrength))
+        self._phase1Untangle(target, max_iters=30, align_weights=self.alignWeight, opti_after=2)
+        if self.cfgParams.qualityRefineIters > 0:
+            self._phase2Refine(target, refine_iters=self.cfgParams.qualityRefineIters)
+
+    def evalAlignment(self):
+        self.precomputeGridStress()
+
         self.gHeat = np.zeros(len(self.gStress), np.float32)
         self.gNeighbors = []
         gEdges = facesToEdges(self.cells) if self.nDim == 2 else hexasToEdges(self.cells)
 
-        for vIdx in range(len(self.gVerts)):
+        for vIdx in range(len(self.gVertz)):
             nEdges = gEdges[np.any(gEdges == vIdx, axis=1)]
             self.gNeighbors.append(nEdges[nEdges != vIdx])
             nDirs = normVec(self.gVertz[self.gNeighbors[-1]] - self.gVertz[vIdx])
 
-            self.gHeat[vIdx] = np.arccos(np.clip(np.abs(np.dot(self.gStress[vIdx], nDirs.T)),0,1).max(axis=0)).mean()
+            self.gHeat[vIdx] = np.arccos(np.clip(np.abs(np.dot(self.gStress[vIdx], nDirs.T)), 0, 1).max(axis=0)).mean()
 
         gHeat = np.rad2deg(self.gHeat)
         for heat in [gHeat, gHeat[self.gInnerMask]]:
-            vals = [heat.min(), heat.max(), heat.mean()] + [(heat < d).sum()/len(heat) for d in [1,5,10]]
-            print('Ea: ' + ('%0.6f, '*len(vals))%tuple(vals))
+            vals = [heat.min(), heat.max(), heat.mean()] + [(heat < d).sum() / len(heat) for d in [1, 5, 10]]
+            print('Ea: ' + ('%0.6f, ' * len(vals)) % tuple(vals))
+
+    def exportDiagnostics(self, out_dir='data/vtk/', tag='baseline'):
+        if not hasattr(self, 'cells'):
+            print('object has no cells yet')
+            return None
+
+        if not hasattr(self, 'gHeat'):
+            self.evalAlignment()
+        elif not hasattr(self, 'gStress'):
+            self.precomputeGridStress()
+        elif not hasattr(self, 'alignWeight'):
+            self.computeAlignWeights()
+
+        if not hasattr(self, 'SJs'):
+            self.evalScaledJacobians()
+
+        if not pyvista_available():
+            print('pyvista is required for VTK export')
+            return None
+
+        os.makedirs(out_dir, exist_ok=True)
+        prefix = '%s%s_' % (self.cfgParams.objName, tag)
+        gVerts = pad2Dto3D(self.gVertz) if self.nDim == 2 else self.gVertz
+        lattice_edges = facesToEdges(self.cells) if self.nDim == 2 else hexasToEdges(self.cells)
+        alignment_deg = np.rad2deg(self.gHeat)
+        align_weight = getattr(self, 'alignWeight', np.full(len(self.gVertz), self.cfgParams.alignStrength))
+
+        if pyvista_available():
+            from vizUtil import edges_to_polydata, save_vtk
+
+            align_mesh = edges_to_polydata(gVerts, lattice_edges)
+            align_mesh['alignment_deg'] = alignment_deg.astype(np.float64)
+            align_mesh['align_weight'] = align_weight.astype(np.float64)
+            save_vtk(align_mesh, os.path.join(out_dir, prefix + 'lattice_alignment.vtk'))
+
+        cells = self.cells if self.nDim == 2 else hexOrderBT2Dg(self.cells)
+        save_hex_quality_vtk(
+            gVerts,
+            cells,
+            self.SJs,
+            os.path.join(out_dir, prefix + 'lattice_quality.vtk'),
+        )
+
+        stress_origins = np.repeat(gVerts, self.nDim, axis=0)
+        stress_vecs = np.vstack(self.gStress)
+        stress_vecs = pad2Dto3D(stress_vecs) if self.nDim == 2 else stress_vecs
+        stress_components = np.tile(np.arange(self.nDim)[::-1], len(gVerts))
+        save_vector_field_vtk(
+            stress_origins,
+            stress_vecs,
+            os.path.join(out_dir, prefix + 'stress_field.vtk'),
+            component_scalars=stress_components,
+        )
+
+        gHeat = alignment_deg
+        metrics = {
+            'nVerts': int(len(self.gVertz)),
+            'nCells': int(len(self.cells)),
+            'msj_min': float(self.SJs.min()),
+            'msj_mean': float(self.SJs.mean()),
+            'alignment_min_deg': float(gHeat.min()),
+            'alignment_max_deg': float(gHeat.max()),
+            'alignment_mean_deg': float(gHeat.mean()),
+            'align_weight_min': float(align_weight.min()),
+            'align_weight_mean': float(align_weight.mean()),
+            'pct_verts_align_weight_lt_0p1': float((align_weight < 0.1).sum() / len(align_weight)),
+            'pct_verts_lt_1deg': float((gHeat < 1).sum() / len(gHeat)),
+            'pct_verts_lt_5deg': float((gHeat < 5).sum() / len(gHeat)),
+            'pct_verts_lt_10deg': float((gHeat < 10).sum() / len(gHeat)),
+        }
+        metrics_path = os.path.join(out_dir, prefix + 'metrics.json')
+        with open(metrics_path, 'w') as fh:
+            json.dump(metrics, fh, indent=2)
+        return metrics
 
     def show(self, cubed = True, withField = True):
         if not viz_available():
@@ -1008,22 +1288,24 @@ class CubeObject:
 if __name__ == "__main__":
 
     # create own config
-    cfgParams = ConfigParams(objName = 'femur',
-                             pLambda = 2,
-                             lambdaRamp = 100,
-                             autoScale = True,
-                             optiAlign = True,
-                             useNormals = True,
-                             stressWeighted = False,
-                             useConstraints = False,
-                             maxIters = 1000,
-                             stopDelta = 0.0001,
-                             gridRes = 14,
-                             finalLayer = False,
-                             useProjection = False,
-                             useTransform = True,
-                             hullTolerance = False,
-                             hullSmoothing = True)
+    # cfgParams = ConfigParams(
+    #     objName='femur',
+    #     pLambda=2,
+    #     lambdaRamp=100,
+    #     autoScale=True,
+    #     optiAlign=True,
+    #     useNormals=True,
+    #     stressWeighted=False,
+    #     useConstraints=False,
+    #     maxIters=1000,
+    #     stopDelta=0.0001,
+    #     gridRes=14,
+    #     finalLayer=False,
+    #     useProjection=False,
+    #     useTransform=True,
+    #     hullTolerance=False,
+    #     hullSmoothing=True,
+    # )
 
     # or load an existing one
     #cfgParams = ConfigParams.fromFile('data/bar2D.cfg')
@@ -1057,6 +1339,19 @@ if __name__ == "__main__":
     #cObj.exportHullsToObj()
     cObj.padHull()
     cObj.restoreInitShape()
+
+    if pyvista_available():
+        cObj.evalAlignment()
+        cObj.evalScaledJacobians()
+        cObj.exportDiagnostics(tag='baseline')
+
+    if cfgParams.qualityOpt:
+        cObj.precomputeGridStress()
+        cObj.optimizeElementQuality()
+        cObj.evalAlignment()
+        cObj.evalScaledJacobians()
+        if pyvista_available():
+            cObj.exportDiagnostics(tag='qualityOpt')
     
     cObj.evalAlignment()
     SJs = cObj.evalScaledJacobians()
@@ -1066,6 +1361,5 @@ if __name__ == "__main__":
     # save results as mesh
     cObj.exportCellsToMesh()
 
-    # show results in mayavi
-    #cObj.show(True, False)
-    cObj.show(False, False)
+    # show results
+    cObj.show(True, False)

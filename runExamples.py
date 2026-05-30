@@ -13,20 +13,27 @@ if __name__ == '__main__':
     alpha = 0.5
 
     # show intermediate results
-    showResults = True
+    showResults = False
+
+    # export headless VTK diagnostics (ParaView / PyVista)
+    exportVtk = True
+
+    # sweep alignStrength for cube validation (writes extra VTK + log lines)
+    sweepAlignStrength = False
 
     # also evaluate materialized tri/tet inputs
     evalInput =  False
 
     # examples included in the paper
     # objNames = ['cube', 'femur', 'fertility', 'kitten', 'spot', 'venus']
-    objNames = ['cube']
+    objNames = ['cube', 'femur']
     #objNames = ['JEB', 'buddhaDown', 'buddhaBack', 'buddhaBelly']
 
     # uncomment to compute only 2D examples (quicker)
     #objNames = ['spot2D', 'bunny2D', 'bar2D']
 
-    res = [['object', 'type', 'method', 'nVerts', 'nCells', 'v/v0', 'c/c0', 'ASJ', 'MSJ']]  
+    res = [['object', 'type', 'method', 'nVerts', 'nCells', 'v/v0', 'c/c0', 'ASJ', 'MSJ']]
+    vtkLog = []
     for objName in objNames:
         # setup input FEM object and apply loads
         fInObj = FemObject('data/%s.frc'%objName, False)
@@ -68,9 +75,72 @@ if __name__ == '__main__':
         cObj.padHull()
         cObj.restoreInitShape()
 
+        if exportVtk or showResults:
+            cObj.evalAlignment()
+            cObj.evalScaledJacobians()
+            baseline_gVertz = cObj.gVertz.copy()
+            baseline_gVerts = cObj.gVerts.copy()
+            if exportVtk:
+                baseline = cObj.exportDiagnostics(tag='baseline')
+                if baseline:
+                    ln = 'VTK baseline (%s): MSJ min=%.6f mean=%.6f, alignment mean=%.2f deg' % (
+                        objName, baseline['msj_min'], baseline['msj_mean'], baseline['alignment_mean_deg'],
+                    )
+                    print(ln)
+                    vtkLog.append(ln)
+
+            if cfgParams.qualityOpt and hasattr(cObj, 'optimizeElementQuality'):
+                cObj.precomputeGridStress()
+                cObj.optimizeElementQuality()
+                cObj.evalAlignment()
+                cObj.evalScaledJacobians()
+                if exportVtk:
+                    quality = cObj.exportDiagnostics(tag='qualityOpt')
+                    if quality:
+                        ln = 'VTK qualityOpt (%s, alignStrength=%.2f): MSJ min=%.6f mean=%.6f, alignment mean=%.2f deg, alignWeight mean=%.3f' % (
+                            objName,
+                            cfgParams.alignStrength,
+                            quality['msj_min'],
+                            quality['msj_mean'],
+                            quality['alignment_mean_deg'],
+                            quality['align_weight_mean'],
+                        )
+                        print(ln)
+                        vtkLog.append(ln)
+
+            if sweepAlignStrength and objName == 'cube':
+                for alignStrength in [0.0, 0.5, 1.0]:
+                    if alignStrength == cfgParams.alignStrength and cfgParams.qualityOpt:
+                        continue
+                    cObj.gVertz = baseline_gVertz.copy()
+                    cObj.gVerts = baseline_gVerts.copy()
+                    cfgParams.alignStrength = alignStrength
+                    cObj.precomputeGridStress()
+                    cObj.optimizeElementQuality()
+                    cObj.evalAlignment()
+                    cObj.evalScaledJacobians()
+                    if exportVtk:
+                        tag = 'qualityOpt_a%.0f' % (alignStrength * 100)
+                        quality = cObj.exportDiagnostics(tag=tag)
+                        if quality:
+                            ln = 'VTK %s (alignStrength=%.2f): MSJ min=%.6f mean=%.6f, alignment mean=%.2f deg' % (
+                                tag, alignStrength, quality['msj_min'], quality['msj_mean'], quality['alignment_mean_deg'],
+                            )
+                            print(ln)
+                            vtkLog.append(ln)
+                cObj.gVertz = baseline_gVertz.copy()
+                cObj.gVerts = baseline_gVerts.copy()
+                cfgParams.alignStrength = 0.5
+                if cfgParams.qualityOpt:
+                    cObj.precomputeGridStress()
+                    cObj.optimizeElementQuality()
+                    cObj.evalAlignment()
+                    cObj.evalScaledJacobians()
+
         # show the optimized deformation
         if showResults:
-            cObj.evalAlignment()
+            if not hasattr(cObj, 'gHeat'):
+                cObj.evalAlignment()
             cObj.show(False, False)
             show_viz(title='Lattice results')
 
@@ -109,3 +179,7 @@ if __name__ == '__main__':
             ln += ', ' + ', '.join(['% 0.6f'%f for f in r[5:]])
             print(ln)
             fh.write(ln+'\n')
+        if vtkLog:
+            fh.write('\n')
+            for ln in vtkLog:
+                fh.write(ln + '\n')
