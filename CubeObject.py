@@ -902,8 +902,13 @@ class CubeObject:
         if align_weights is None:
             align_weights = np.zeros(len(self.gVertz), np.float32)
 
+        SJs = computeJacobians(self.gVertz[cells], True)
         for k in range(max_iters):
-            SJs = computeJacobians(self.gVertz[cells], True)
+            prev_min = float(SJs.min())
+            if k > 0:
+                SJs = computeJacobians(self.gVertz[cells], True)
+                if abs(SJs.min() - prev_min) < 1e-4:
+                    break
             sjMask = SJs < target
             print('Phase 1 iter %d: MSJ min=%.6f, below target: %d/%d' % (k, SJs.min(), sjMask.sum(), len(SJs)))
             if not np.any(sjMask):
@@ -992,7 +997,7 @@ class CubeObject:
             self._reprojectHullVertices(vIdxs)
             new_min = float(computeJacobians(self.gVertz[cells], True).min())
             print('Phase 2 sweep %d: MSJ min=%.6f' % (sweep, new_min))
-            if new_min - prev_min < 1e-4:
+            if abs(new_min - prev_min) < 1e-4:
                 break
 
     def optimizeElementQuality(self):

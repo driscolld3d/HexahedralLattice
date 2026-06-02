@@ -18,6 +18,9 @@ if __name__ == '__main__':
     # export headless VTK diagnostics (ParaView / PyVista)
     exportVtk = True
 
+    # also export materialized solid volume meshes alongside beam/wall VTK
+    exportMaterializedVolume = True
+
     # sweep alignStrength for cube validation (writes extra VTK + log lines)
     sweepAlignStrength = False
 
@@ -26,7 +29,7 @@ if __name__ == '__main__':
 
     # examples included in the paper
     # objNames = ['cube', 'femur', 'fertility', 'kitten', 'spot', 'venus']
-    objNames = ['cube', 'femur']
+    objNames = ['cube-highres']
     #objNames = ['JEB', 'buddhaDown', 'buddhaBack', 'buddhaBelly']
 
     # uncomment to compute only 2D examples (quicker)
@@ -167,6 +170,38 @@ if __name__ == '__main__':
                 SJs = fResObj.evalScaledJacobians(False)
                 mTag = 'w' if walled else 'b'
                 res.append([objName, fResObj.mTypeInit + '_' + mTag, useOpti, fResObj.nVerts, fResObj.nElems, fResObj.vol / fResObj.volInit, c1 / c0, SJs.mean(), SJs.min()])
+                if exportVtk:
+                    methodTag = ('beam' if not walled else 'wall') + ('_taustar' if useOpti else '_tau')
+                    vtk_info = fResObj.exportMaterializationVtk(
+                        tag=methodTag,
+                        out_dir='data/vtk/',
+                        export_volume=exportMaterializedVolume,
+                    )
+                    if vtk_info:
+                        if exportMaterializedVolume and 'volume_path' in vtk_info:
+                            ln = 'VTK materialization volume (%s, %s): %s' % (
+                                objName, methodTag, vtk_info['volume_path'],
+                            )
+                            print(ln)
+                            vtkLog.append(ln)
+                        if walled:
+                            ln = 'VTK materialization (%s, %s): thickness min=%.6f mean=%.6f max=%.6f' % (
+                                objName,
+                                methodTag,
+                                vtk_info['thickness_min'],
+                                vtk_info['thickness_mean'],
+                                vtk_info['thickness_max'],
+                            )
+                        else:
+                            ln = 'VTK materialization (%s, %s): radius min=%.6f mean=%.6f max=%.6f' % (
+                                objName,
+                                methodTag,
+                                vtk_info['radius_min'],
+                                vtk_info['radius_mean'],
+                                vtk_info['radius_max'],
+                            )
+                        print(ln)
+                        vtkLog.append(ln)
 
     with open(builtins.logDir + 'examples.log', 'w') as fh:
         ln = ', '.join(['% 9s'%s for s in res[0]])

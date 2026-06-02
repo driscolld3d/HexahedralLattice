@@ -25,8 +25,6 @@ from drbutil import (
     facesToTris,
     flatten,
     hexOrderDg2BT,
-    hexaToEdges,
-    hexaToFaces,
     hexaToTetras,
     hexasToEdges,
     hexasToFaces,
@@ -38,7 +36,6 @@ from drbutil import (
     pad2Dto3D,
     simpleDets,
     simpleSign,
-    tetToEdges,
     tetrasToFaces,
     tetsToEdges,
     tqdm,
@@ -46,27 +43,8 @@ from drbutil import (
     writeObjFile,
     writeStressFile,
 )
-from femUtil import (
-    dg1Project,
-    eps,
-    linear_elasticity,
-    materializeFaceVerts,
-    materializeHexVerts,
-    materializeTetVerts,
-    optimizeTaus,
-    pypardisoFound,
-    solver_pypardiso,
-)
-from vizUtil import (
-    register_edge_wireframe,
-    register_point_markers,
-    register_surface_mesh,
-    register_vector_field,
-    register_volume_mesh,
-    reset_session,
-    show_viz,
-    viz_available,
-)
+import vizUtil
+import femUtil
 
 # FEM constants
 youngs_modulus = 1000.0
@@ -113,14 +91,14 @@ class FemObject:
                     
                     if '-' in line[2]:
                         fData = (-d, float(line[-1]))
-                        f = lambda vs, fIdx, tol = eps: vs[:,self.funData[fIdx][0]] <= (self.funData[fIdx][1] + tol)
+                        f = lambda vs, fIdx, tol = femUtil.eps: vs[:,self.funData[fIdx][0]] <= (self.funData[fIdx][1] + tol)
                     else:
                         fData = (d, float(line[-1]))
-                        f = lambda vs, fIdx, tol = eps: vs[:,self.funData[fIdx][0]] >= (self.funData[fIdx][1] - tol)
+                        f = lambda vs, fIdx, tol = femUtil.eps: vs[:,self.funData[fIdx][0]] >= (self.funData[fIdx][1] - tol)
                         
                 elif line[1] == 'r':
                     fData = (np.float32(line[2:-1]), float(line[-1]))
-                    f = lambda vs, fIdx, tol = eps: norm(vs - self.funData[fIdx][0]) < self.funData[fIdx][1] + tol
+                    f = lambda vs, fIdx, tol = femUtil.eps: norm(vs - self.funData[fIdx][0]) < self.funData[fIdx][1] + tol
     
                 if line[0] == 'fix':
                     self.fixFuns.append(f)
@@ -213,7 +191,7 @@ class FemObject:
             
         self.eVector = fem.ElementVector(self.eType)
         self.basis = fem.Basis(self.meshInit, self.eVector, fem.MappingIsoparametric(self.meshInit, self.eType), 0)
-        self.K = fem.asm(linear_elasticity(pLambda, pMu), self.basis)    
+        self.K = fem.asm(femUtil.linear_elasticity(pLambda, pMu), self.basis)    
 
         if self.nDim == 2:
             tris = self.ts if self.mType == 'tri' else facesToTris(self.ts)
@@ -246,13 +224,32 @@ class FemObject:
         for eIdx, bElement in tqdm(enumerate(bElements), total = len(bElements), ascii=True, desc='boundaryWeights'):
             self.bWeights[bElement] += bElementWeights[eIdx]
 
+    def _captureLatticeState(self, alpha, walled, vertex_taus=None):
+        if self.nDim == 3:
+            self.latticeVerts = self.meshInit.doflocs.T.copy()
+            self.latticeEdges = self.meshInit.edges.T.copy()
+            self.latticeFaces = self.meshInit.facets.T.copy()
+        else:
+            faces = self.cs if self.mTypeInit == 'cell' else self.ts
+            self.latticeVerts = self.verts.copy()
+            self.latticeEdges = facesToEdges(faces)
+            self.latticeFaces = np.asarray(faces)
+        self.latticeBoundaryVertMask = self.boundaryVertMask.copy()
+        if vertex_taus is None:
+            self.vertexTaus = np.full(len(self.latticeVerts), femUtil.base_tau(alpha, self.mTypeInit, walled), np.float32)
+        else:
+            self.vertexTaus = np.asarray(vertex_taus, dtype=np.float32)
+
     def materialize(self, alpha = 0.5, walled = False):
         self.materialized = [alpha, walled]
         if self.mType in ['tri', 'quad']:
+            self._captureLatticeState(alpha, False)
             self.materializeTriQuad(alpha)
         elif self.mType == 'tet':
+            self._captureLatticeState(alpha, walled)
             self.materializeTet(alpha, walled)
         elif self.mType == 'hex':
+            self._captureLatticeState(alpha, walled)
             self.materializeHex(alpha, walled)
 
     def materializeOpti(self, alpha = 0.5, walled = False, weights = None):
@@ -265,33 +262,39 @@ class FemObject:
             vertsOrig = self.verts
             facesOrig = self.ts
             edgesOrig = facesToEdges(facesOrig)
-            
+            self._captureLatticeState(alpha, False)
+
             self.materializeTriQuad(alpha, False, False)
 
-            taus = optimizeTaus(self.volInit * alpha, ws, vertsOrig, [edgesOrig, facesOrig], self.ts, self.mTypeInit)
-            self.verts = materializeFaceVerts(taus, ws, vertsOrig, edgesOrig, facesOrig, self.mTypeInit)
+            p = femUtil.ptimizeTaus(self.volInit * alpha, ws, vertsOrig, [edgesOrig, facesOrig], self.ts, self.mTypeInit)
+            self.vertexTaus = femUtil.bandedTau(p, ws, self.mTypeInit)
+            self.verts = femUtil.materializeFaceVerts(p, ws, vertsOrig, edgesOrig, facesOrig, self.mTypeInit)
 
         elif self.mType == 'tet':
             vertsOrig = self.meshInit.doflocs.T
             edgesOrig = self.meshInit.edges.T
             trisOrig = self.meshInit.facets.T
             tetsOrig = self.meshInit.t.T
+            self._captureLatticeState(alpha, walled)
 
             self.materializeTet(alpha, walled, False, False)
 
-            taus = optimizeTaus(self.volInit * alpha, ws, vertsOrig, [edgesOrig, trisOrig, tetsOrig], self.ts, self.mTypeInit, walled)
-            self.verts = materializeTetVerts(taus, ws, vertsOrig, edgesOrig, trisOrig, tetsOrig, self.mTypeInit, walled)
+            p = femUtil.optimizeTaus(self.volInit * alpha, ws, vertsOrig, [edgesOrig, trisOrig, tetsOrig], self.ts, self.mTypeInit, walled)
+            self.vertexTaus = femUtil.bandedTau(p, ws, self.mTypeInit, walled)
+            self.verts = femUtil.materializeTetVerts(p, ws, vertsOrig, edgesOrig, trisOrig, tetsOrig, self.mTypeInit, walled)
 
         elif self.mType == 'hex':
             vertsOrig = self.meshInit.doflocs.T
             edgesOrig = self.meshInit.edges.T
             quadsOrig = self.meshInit.facets.T
             hexasOrig = self.meshInit.t.T
+            self._captureLatticeState(alpha, walled)
 
             self.materializeHex(alpha, walled, False, False)
 
-            taus = optimizeTaus(self.volInit * alpha, ws, vertsOrig, [edgesOrig, quadsOrig, hexasOrig], self.ts, self.mTypeInit, walled)
-            self.verts = materializeHexVerts(taus, ws, vertsOrig, edgesOrig, quadsOrig, hexasOrig, self.mTypeInit, walled)
+            p = femUtil.optimizeTaus(self.volInit * alpha, ws, vertsOrig, [edgesOrig, quadsOrig, hexasOrig], self.ts, self.mTypeInit, walled)
+            self.vertexTaus = femUtil.bandedTau(p, ws, self.mTypeInit, walled)
+            self.verts = femUtil.materializeHexVerts(p, ws, vertsOrig, edgesOrig, quadsOrig, hexasOrig, self.mTypeInit, walled)
 
         self.initMaterializedFEM()
 
@@ -325,7 +328,7 @@ class FemObject:
         print('basis', time() - st)
 
         st = time()
-        self.K = fem.asm(linear_elasticity(pLambda, pMu), self.basis)
+        self.K = fem.asm(femUtil.linear_elasticity(pLambda, pMu), self.basis)
         print('K', time() - st)
 
         st = time()
@@ -342,11 +345,8 @@ class FemObject:
         edges = facesToEdges(faces)
 
         if withVerts:
-            if self.mType == 'tri':
-                tau = (1 - np.sqrt(1 - alpha)) / 3
-            if self.mType == 'quad':
-                tau = (1 - np.sqrt(1 - alpha)) / 2
-            self.verts = materializeFaceVerts(None, tau, verts, edges, faces, self.mType)
+            tau = femUtil.base_tau(alpha, self.mType, False)
+            self.verts = femUtil.materializeFaceVerts(None, tau, verts, edges, faces, self.mType)
 
         boundaryVertMask = flatten([[self.boundaryVertMask[edge].all()] * 2 for edge in edges])
         es = np.repeat(edges, 2, axis=0)
@@ -393,26 +393,19 @@ class FemObject:
         tets = self.meshInit.t.T
 
         self.volInit = computeTetraVolumes(verts[tets], False).sum()
-    
+
+        if withVerts:
+            tau = femUtil.base_tau(alpha, self.mType, walled)
+            self.verts = femUtil.materializeTetVerts(None, tau, verts, edges, faces, tets, self.mType, walled)
+
         if walled:
-            tau = (1 - (1 - alpha)**(1/3)) / 4
             numEdgeVerts = 3
             numFaceVerts = 7
             numCellVerts = 14
         else:
-            taus = {0.25: 0.0943680425, 0.5: 0.1448414, 0.75: 0.195888335}
-            if alpha in taus.keys(): # exact values
-                tau = taus[alpha]
-            else: # approximation with magic numbers
-                p = np.sqrt(42)/5 + 2 # 3.29615807
-                q = -np.pi/2 - 1 - 2**(1/3)/2 + np.sqrt(6)/2 + 3*np.sqrt(2)/2 # 0.14528211
-                tau = np.arcsin(alpha*2-1)/(p*np.pi)+q
             numEdgeVerts = 2
             numFaceVerts = 3
             numCellVerts = 4
-
-        if withVerts:
-            self.verts = materializeTetVerts(None, tau, verts, edges, faces, tets, self.mType, walled)
 
         boundaryVertMask = []
         
@@ -542,11 +535,8 @@ class FemObject:
         self.volInit = computeTetraVolumes(verts[hexaTets], False).sum()
 
         if withVerts:
-            if walled:
-                tau = (1 - (1 - alpha)**(1/3)) / 2
-            else:
-                tau = np.arcsin(alpha*2-1)/(2*np.pi)+1/4
-            self.verts = materializeHexVerts(None, tau, verts, edges, faces, hexas, self.mType, walled)
+            tau = femUtil.base_tau(alpha, self.mType, walled)
+            self.verts = femUtil.materializeHexVerts(None, tau, verts, edges, faces, hexas, self.mType, walled)
         
         boundaryVertMask = []
 
@@ -690,8 +680,8 @@ class FemObject:
             self.cnds = fem.condense(self.K, b = self.f, D = self.D)
         
         print('solving...')
-        if pypardisoFound:
-            self.u = fem.solve(*self.cnds, solver = solver_pypardiso)
+        if femUtil.pypardisoFound:
+            self.u = fem.solve(*self.cnds, solver = femUtil.solver_pypardiso)
         else:
             self.u = fem.solve(*self.cnds)
         print('done')
@@ -711,14 +701,14 @@ class FemObject:
         C_sym_grad = C(sym_grad(self.u1))
         self.C = np.transpose(C_sym_grad, axes=[2,3,0,1])
 
-        if pypardisoFound:
-            s00 = dg1Project(self.dg1, C_sym_grad[0,0])
-            s01 = dg1Project(self.dg1, C_sym_grad[0,1])
-            s11 = dg1Project(self.dg1, C_sym_grad[1,1])
+        if femUtil.pypardisoFound:
+            s00 = femUtil.dg1Project(self.dg1, C_sym_grad[0,0])
+            s01 = femUtil.dg1Project(self.dg1, C_sym_grad[0,1])
+            s11 = femUtil.dg1Project(self.dg1, C_sym_grad[1,1])
             if self.mType in ['tet', 'hex']:
-                s02 = dg1Project(self.dg1, C_sym_grad[0,2])
-                s12 = dg1Project(self.dg1, C_sym_grad[1,2])
-                s22 = dg1Project(self.dg1, C_sym_grad[2,2])
+                s02 = femUtil.dg1Project(self.dg1, C_sym_grad[0,2])
+                s12 = femUtil.dg1Project(self.dg1, C_sym_grad[1,2])
+                s22 = femUtil.dg1Project(self.dg1, C_sym_grad[2,2])
         else:
             s00 = self.dg1.project(C_sym_grad[0,0])
             s01 = self.dg1.project(C_sym_grad[0,1])
@@ -761,18 +751,18 @@ class FemObject:
         return self.SJs
 
     def showPs(self):
-        if not viz_available() or self.nDim < 3:
+        if not vizUtil.viz_available() or self.nDim < 3:
             print('Either PyVista/Qt is not installed or model is 2D.')
             return
 
         import pyvista as pv
 
-        reset_session()
+        vizUtil.reset_session()
         vsInit = self.verts if hasattr(self, 'verts') else self.meshInit.doflocs.T
         if self.mType == 'tet':
             tetsInit = self.ts if hasattr(self, 'ts') else self.meshInit.t.T
             scalar = self.vmStress if hasattr(self, 'vmStress') else None
-            register_volume_mesh(
+            vizUtil.register_volume_mesh(
                 'input_tetInit',
                 vsInit,
                 tetsInit,
@@ -783,7 +773,7 @@ class FemObject:
         else:
             hexasInit = self.meshInit.t.T[:, [0, 3, 6, 2, 1, 5, 7, 4]]
             scalar = self.vmStress if hasattr(self, 'vmStress') else None
-            register_volume_mesh(
+            vizUtil.register_volume_mesh(
                 'input_hexInit',
                 vsInit,
                 hexasInit,
@@ -796,7 +786,7 @@ class FemObject:
             vsTrans = self.meshDeformed.doflocs.T
             cells = tetsInit if self.mType == 'tet' else hexasInit
             cell_type = pv.CellType.TETRA if self.mType == 'tet' else pv.CellType.HEXAHEDRON
-            register_volume_mesh(
+            vizUtil.register_volume_mesh(
                 'result_deformed',
                 vsTrans,
                 cells,
@@ -806,10 +796,10 @@ class FemObject:
                 opacity=0.5,
             )
 
-        show_viz(title='FEM volume results')
+        vizUtil.show_viz(title='FEM volume results')
         
     def show(self, showField = True, showVerts = False, showVectors = False, showDeformed = True, showLabels = False):
-        if not viz_available():
+        if not vizUtil.viz_available():
             print('PyVista, pyvistaqt, and PySide6 are required for visualization.')
             return
 
@@ -828,13 +818,13 @@ class FemObject:
         scals = icdf(self.vmStress) ** 0.5 if hasattr(self, 'vmStress') else np.zeros(len(vsInit))
 
         if self.nDim == 2:
-            register_surface_mesh(
+            vizUtil.register_surface_mesh(
                 'init_surface',
                 vsInit,
                 facesToTris(elementsInit),
                 scalars=scals,
             )
-            register_edge_wireframe(
+            vizUtil.register_edge_wireframe(
                 'init_edges',
                 vsInit,
                 es,
@@ -842,7 +832,7 @@ class FemObject:
                 color=(0, 0, 0),
             )
         else:
-            register_edge_wireframe(
+            vizUtil.register_edge_wireframe(
                 'init_edges',
                 vsInit,
                 es,
@@ -853,14 +843,14 @@ class FemObject:
         if showDeformed and hasattr(self, 'meshDeformed'):
             vsTrans = self.meshDeformed.doflocs.T if self.mType in ['tet', 'hex'] else pad2Dto3D(self.meshDeformed.doflocs.T)
             if self.nDim == 2:
-                register_surface_mesh(
+                vizUtil.register_surface_mesh(
                     'deformed_surface',
                     vsTrans,
                     facesToTris(elementsInit),
                     scalars=scals,
                 )
             else:
-                register_edge_wireframe(
+                vizUtil.register_edge_wireframe(
                     'deformed_edges',
                     vsTrans,
                     es,
@@ -869,14 +859,14 @@ class FemObject:
                 )
 
         if showVerts:
-            register_point_markers('vertices', vsInit, scalars=scals, radius=self.sf * 0.05)
+            vizUtil.register_point_markers('vertices', vsInit, scalars=scals, radius=self.sf * 0.05)
 
         if showLabels:
             print('vertex labels are disabled by default (very slow for large models)')
 
         if showVectors and hasattr(self, 'u'):
             uVecs = pad2Dto3D(self.u.reshape(-1, self.nDim))
-            register_vector_field(
+            vizUtil.register_vector_field(
                 'displacement',
                 vsInit,
                 uVecs,
@@ -889,7 +879,7 @@ class FemObject:
             pStress = np.vstack(self.pStress)
             stress_vecs = pStress if self.mType in ['tet', 'hex'] else pad2Dto3D(pStress)
             stress_scals = np.tile(np.arange(self.nDim)[::-1], len(vsInit))
-            register_vector_field(
+            vizUtil.register_vector_field(
                 'principal_stress',
                 stress_origins,
                 stress_vecs,
@@ -898,7 +888,7 @@ class FemObject:
             )
 
     def showForces(self, showLabels = False):
-        if not viz_available():
+        if not vizUtil.viz_available():
             print('PyVista, pyvistaqt, and PySide6 are required for visualization.')
             return
 
@@ -914,7 +904,7 @@ class FemObject:
 
         vsInit = pad2Dto3D(self.meshInit.doflocs.T) if self.nDim == 2 else self.meshInit.doflocs.T
 
-        register_edge_wireframe(
+        vizUtil.register_edge_wireframe(
             'boundary_edges',
             vsInit,
             es,
@@ -929,7 +919,7 @@ class FemObject:
         scals[self.vIdxsFix] = 1
         scals[self.vIdxsFlx] = 2
         print('nFix: %d, nFlex: %d'%(len(self.vIdxsFix), len(self.vIdxsFlx)))
-        register_point_markers(
+        vizUtil.register_point_markers(
             'boundary_vertices',
             vsInit,
             scalars=scals,
@@ -938,7 +928,7 @@ class FemObject:
 
         if hasattr(self, 'f'):
             fVecs = pad2Dto3D(self.f.reshape(-1, self.nDim)) if self.nDim == 2 else self.f.reshape(-1, self.nDim)
-            register_vector_field(
+            vizUtil.register_vector_field(
                 'applied_forces',
                 vsInit[self.vIdxsFlx],
                 fVecs[self.vIdxsFlx],
@@ -975,7 +965,72 @@ class FemObject:
             if self.materialized:
                 fileName += '_' + ('wall' if self.materialized[1] else 'beam')
                 fileName += ('_%d'%(self.materialized[0]*100)) if self.materialized[0] > 0 else '_tau'
-        return fileName            
+        return fileName
+
+    def exportMaterializationVtk(self, out_dir='data/vtk/', tag=None, export_volume=False):
+        if not vizUtil.pyvista_available():
+            print('pyvista is required for VTK export')
+            return None
+        if not self.materialized or not hasattr(self, 'vertexTaus'):
+            return None
+
+        os.makedirs(out_dir, exist_ok=True)
+        obj_name = os.path.basename(self.inputFile).split('.')[0]
+        prefix = '%s_%s_' % (obj_name, tag) if tag else '%s_' % obj_name
+        walled = self.materialized[1]
+        result = {}
+
+        if export_volume:
+            vol_path = os.path.join(out_dir, prefix + 'volume.vtk')
+            dg_hex = self.nDim == 3 and self.mTypeInit == 'hex'
+            vizUtil.save_volume_vtk(
+                self.verts, self.ts, vol_path, n_dim=self.nDim, dg_node_order=dg_hex,
+            )
+            result['volume_path'] = vol_path
+
+        if not walled:
+            end_radii = femUtil.compute_beam_end_radii(
+                self.latticeVerts,
+                self.latticeEdges,
+                self.latticeFaces,
+                self.vertexTaus,
+                self.mTypeInit,
+                averagedTaus=False,
+            )
+            path = os.path.join(out_dir, prefix + 'beams.vtk')
+            vizUtil.save_beam_vtk(self.latticeVerts, self.latticeEdges, end_radii, path, vertex_taus=self.vertexTaus)
+            result.update({
+                'path': path,
+                'radius_min': float(end_radii.min()),
+                'radius_mean': float(end_radii.mean()),
+                'radius_max': float(end_radii.max()),
+            })
+            return result
+
+        if self.nDim < 3:
+            return result or None
+
+        thickness = femUtil.compute_wall_thickness(
+            self.latticeVerts,
+            self.latticeEdges,
+            self.latticeFaces,
+            self.vertexTaus,
+            self.mTypeInit,
+            boundary_vert_mask=self.latticeBoundaryVertMask,
+        )
+        path = os.path.join(out_dir, prefix + 'wall_surface.vtk')
+        vizUtil.save_wall_surface_vtk(
+            self.verts, self.ts, thickness, path,
+            dg_node_order=(self.mTypeInit == 'hex'),
+        )
+        positive = thickness[self.latticeBoundaryVertMask & (thickness > 0)]
+        result.update({
+            'path': path,
+            'thickness_min': float(positive.min()) if len(positive) else 0.0,
+            'thickness_mean': float(positive.mean()) if len(positive) else 0.0,
+            'thickness_max': float(thickness.max()),
+        })
+        return result
 
 
 if __name__ == "__main__":

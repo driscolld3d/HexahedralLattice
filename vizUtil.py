@@ -248,6 +248,8 @@ def show_viz(title='Visualization', block=True, reset=True):
 
 
 VTK_HEXAHEDRON = 12
+# deal.II / skfem hex node order -> VTK/ParaView hexahedron order
+HEX_ORDER_DG2VTK = np.array([0, 3, 6, 2, 1, 5, 7, 4], dtype=np.int64)
 
 
 def save_vtk(mesh, file_path):
@@ -266,6 +268,76 @@ def save_edge_scalars_vtk(verts, edges, point_scalars, path, scalar_name='alignm
 def save_hex_quality_vtk(verts, cells, cell_scalars, path, scalar_name='msj'):
     mesh = volume_mesh(verts, cells, VTK_HEXAHEDRON)
     mesh.cell_data[scalar_name] = np.asarray(cell_scalars, dtype=np.float64)
+    save_vtk(mesh, path)
+
+
+def save_beam_vtk(verts, edges, end_radii, path, vertex_taus=None, scalar_name='beam_radius'):
+    # ParaView: Tube filter with "Vary Radius By Scalar" on beam_radius.
+    # Endpoints are duplicated per edge so each edge end keeps its own radius.
+    import pyvista as pv
+
+    verts = np.asarray(verts, dtype=np.float64)
+    edges = np.asarray(edges, dtype=np.int64)
+    end_radii = np.asarray(end_radii, dtype=np.float64)
+    n_edges = len(edges)
+    points = np.zeros((2 * n_edges, verts.shape[1]), dtype=np.float64)
+    beam_radius = np.zeros(2 * n_edges, dtype=np.float64)
+    lines = np.zeros(3 * n_edges, dtype=np.int64)
+    for ei, (i, j) in enumerate(edges):
+        points[2 * ei] = verts[i]
+        points[2 * ei + 1] = verts[j]
+        beam_radius[2 * ei] = end_radii[ei, 0]
+        beam_radius[2 * ei + 1] = end_radii[ei, 1]
+        lines[3 * ei : 3 * ei + 3] = [2, 2 * ei, 2 * ei + 1]
+    mesh = pv.PolyData(points, lines=lines)
+    mesh[scalar_name] = beam_radius
+    if vertex_taus is not None:
+        vertex_taus = np.asarray(vertex_taus, dtype=np.float64)
+        tau = np.zeros(2 * n_edges, dtype=np.float64)
+        for ei, (i, j) in enumerate(edges):
+            tau[2 * ei] = vertex_taus[i]
+            tau[2 * ei + 1] = vertex_taus[j]
+        mesh['tau'] = tau
+    save_vtk(mesh, path)
+
+
+def save_volume_vtk(verts, cells, path, n_dim=3, dg_node_order=False):
+    if n_dim == 2:
+        import pyvista as pv
+
+        verts = pad2Dto3D(verts)
+        cells = np.hstack([np.full((len(cells), 1), 4, dtype=np.int64), cells]).ravel()
+        mesh = pv.PolyData(verts, cells)
+    else:
+        cells = np.asarray(cells, dtype=np.int64)
+        if dg_node_order:
+            cells = cells[:, HEX_ORDER_DG2VTK]
+        mesh = volume_mesh(verts, cells, VTK_HEXAHEDRON)
+    save_vtk(mesh, path)
+
+
+def save_wall_surface_vtk(verts, hex_cells, lattice_thickness, path, scalar_name='wall_thickness', dg_node_order=False):
+    from drbutil import hexOrderDg2BT
+    from femUtil import extract_hex_boundary_faces
+
+    verts = np.asarray(verts, dtype=np.float64)
+    lattice_thickness = np.asarray(lattice_thickness, dtype=np.float64)
+    hex_cells = np.asarray(hex_cells, dtype=np.int64)
+    if dg_node_order:
+        hex_cells = hexOrderDg2BT(hex_cells)
+    boundary_quads = extract_hex_boundary_faces(hex_cells)
+    if len(boundary_quads) == 0:
+        raise ValueError('no boundary faces found on hex mesh')
+
+    tris = []
+    for quad in boundary_quads:
+        tris.append([quad[0], quad[1], quad[2]])
+        tris.append([quad[0], quad[2], quad[3]])
+
+    mesh = faces_to_surface(verts, np.asarray(tris, dtype=np.int64))
+    point_thickness = np.zeros(len(verts), dtype=np.float64)
+    point_thickness[: len(lattice_thickness)] = lattice_thickness
+    mesh[scalar_name] = point_thickness
     save_vtk(mesh, path)
 
 

@@ -101,9 +101,21 @@ except ImportError:
 else:
     pypardisoFound = True
     print('using pypardiso')
+    from pypardiso.scipy_aliases import pypardiso_solver as _pypardiso_solver
+    def _pardiso_has_cache(solver):
+        stored = solver.factorized_A
+        if isinstance(stored, str):
+            return bool(stored)
+        return hasattr(stored, 'shape') and stored.shape[0] > 0
     def solver_pypardiso(A, b, **kwargs):
         # mkl stores factorized (huge) matrix in undeletable memory
-        return pypardiso.spsolve(A, b, factorize = len(b) < 1000000, **kwargs)
+        factorize = len(b) < 1000000
+        if not _pypardiso_solver._is_already_factorized(A) and _pardiso_has_cache(_pypardiso_solver):
+            _pypardiso_solver.free_memory()
+        result = pypardiso.spsolve(A, b, factorize = factorize, **kwargs)
+        if not factorize:
+            _pypardiso_solver.free_memory()
+        return result
 
     def dg1Project(dg1, Csg):
         M, f = dg1._projection(Csg)
@@ -112,7 +124,7 @@ else:
         return fem.solve(M, f, solver = solver_pypardiso)
 
 
-if sys.platform != 'win32' or '-mp' in sys.argv:
+if '-mp' in sys.argv:
     print('mpCPU:', cpuCount)
     def linear_elasticity(Lambda=1., Mu=1.):
         """Weak form of the linear elasticity operator."""
@@ -176,6 +188,167 @@ def computeOptiPoint(cIdx, cells, vts, useBB = False):
             show_viz(title='Optimization samples')
 
     return sPts[np.argmax(mSJs)]   
+
+def base_tau(alpha, mType, walled=False):
+    alpha = abs(alpha)
+    if mType in ['tri', 'quad']:
+        if mType == 'tri':
+            return (1 - np.sqrt(1 - alpha)) / 3
+        return (1 - np.sqrt(1 - alpha)) / 2
+    if mType == 'tet':
+        if walled:
+            return (1 - (1 - alpha) ** (1 / 3)) / 4
+        taus = {0.25: 0.0943680425, 0.5: 0.1448414, 0.75: 0.195888335}
+        if alpha in taus:
+            return taus[alpha]
+        else: # approximation with magic numbers
+            p = np.sqrt(42) / 5 + 2
+            q = -np.pi / 2 - 1 - 2 ** (1 / 3) / 2 + np.sqrt(6) / 2 + 3 * np.sqrt(2) / 2
+            return np.arcsin(alpha * 2 - 1) / (p * np.pi) + q
+    if walled:
+        return (1 - (1 - alpha) ** (1 / 3)) / 2
+    return np.arcsin(alpha * 2 - 1) / (2 * np.pi) + 1 / 4
+
+
+def _edge_endpoint_taus(vertex_taus, edge, averagedTaus=True):
+    if averagedTaus:
+        t = vertex_taus[edge].mean()
+        return t, t
+    return vertex_taus[edge[0]], vertex_taus[edge[1]]
+
+
+def _face_element_type(face, mType):
+    if len(face) == 3:
+        return 'tri'
+    if len(face) == 4:
+        return 'quad'
+    return mType
+
+
+def _face_weight_row(face, vertex_taus, corner_idx, mType, averagedTaus=True):
+    if averagedTaus:
+        corner_taus = [vertex_taus[face].mean()] * len(face)
+    else:
+        corner_taus = vertex_taus[face]
+    face_mtype = _face_element_type(face, mType)
+    if face_mtype == 'tri':
+        t0, t1, t2 = corner_taus
+        return [[1 - 2 * t0, t0, t0], [t1, 1 - 2 * t1, t1], [t2, t2, 1 - 2 * t2]][corner_idx]
+    if face_mtype == 'quad':
+        a = lambda t: t ** 2 - 2 * t + 1
+        b = lambda t: t - t ** 2
+        c = lambda t: t ** 2
+        t0, t1, t2, t3 = corner_taus
+        rows = [
+            [a(t0), b(t0), c(t0), b(t0)],
+            [b(t1), a(t1), b(t1), c(t1)],
+            [c(t2), b(t2), a(t2), b(t2)],
+            [b(t3), c(t3), b(t3), a(t3)],
+        ]
+        return rows[corner_idx]
+    t = corner_taus[corner_idx]
+    fW = [t, 1 - 2 * t, t] + [0] * (len(face) - 3)
+    return np.roll(fW, corner_idx)
+
+
+def _face_corner_point(verts, face, vertex_taus, corner_idx, mType, averagedTaus=True):
+    weights = _face_weight_row(face, vertex_taus, corner_idx, mType, averagedTaus)
+    return np.dot(weights, verts[face])
+
+
+def _point_line_distance(point, line_a, line_b):
+    ab = line_b - line_a
+    ab_len = norm(ab)
+    if ab_len <= eps:
+        return 0.0
+    if ab.shape[-1] == 2:
+        return abs(ab[0] * (point[1] - line_a[1]) - ab[1] * (point[0] - line_a[0])) / ab_len
+    return norm(np.cross(point - line_a, ab)) / ab_len
+
+
+def _edge_to_face_map(faces):
+    edge_faces = {}
+    for fi, face in enumerate(faces):
+        m = len(face)
+        for k in range(m):
+            key = tuple(sorted((face[k], face[(k + 1) % m])))
+            edge_faces.setdefault(key, []).append(fi)
+    return edge_faces
+
+
+def compute_beam_end_radii(lattice_verts, edges, faces, vertex_taus, mTypeInit, averagedTaus=True):
+    lattice_verts = np.asarray(lattice_verts, dtype=np.float64)
+    edges = np.asarray(edges, dtype=np.int64)
+    vertex_taus = np.asarray(vertex_taus, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
+    end_radii = np.zeros((len(edges), 2), dtype=np.float64)
+    edge_faces = _edge_to_face_map(faces)
+
+    for ei, edge in enumerate(edges):
+        i, j = edge
+        va, vb = lattice_verts[i], lattice_verts[j]
+        t0, t1 = _edge_endpoint_taus(vertex_taus, edge, averagedTaus)
+        edge_key = tuple(sorted(edge))
+        face_ids = edge_faces.get(edge_key, [])
+
+        inset0 = (1 - t0) * va + t0 * vb
+        dist0 = _point_line_distance(inset0, va, vb)
+        for fi in face_ids:
+            face = faces[fi]
+            corner_idx = np.where(face == i)[0]
+            if len(corner_idx):
+                pt = _face_corner_point(lattice_verts, face, vertex_taus, corner_idx[0], mTypeInit, averagedTaus)
+                dist0 = max(dist0, _point_line_distance(pt, va, vb))
+        end_radii[ei, 0] = dist0
+
+        inset1 = t1 * va + (1 - t1) * vb
+        dist1 = _point_line_distance(inset1, va, vb)
+        for fi in face_ids:
+            face = faces[fi]
+            corner_idx = np.where(face == j)[0]
+            if len(corner_idx):
+                pt = _face_corner_point(lattice_verts, face, vertex_taus, corner_idx[0], mTypeInit, averagedTaus)
+                dist1 = max(dist1, _point_line_distance(pt, va, vb))
+        end_radii[ei, 1] = dist1
+
+    return end_radii
+
+
+def compute_wall_thickness(
+    lattice_verts,
+    edges,
+    faces,
+    vertex_taus,
+    mTypeInit,
+    boundary_vert_mask=None,
+    averagedTaus=True,
+):
+    lattice_verts = np.asarray(lattice_verts, dtype=np.float64)
+    vertex_taus = np.asarray(vertex_taus, dtype=np.float64)
+    faces = np.asarray(faces, dtype=np.int64)
+    thickness = np.zeros(len(lattice_verts), dtype=np.float64)
+
+    for face in faces:
+        for corner_idx, vidx in enumerate(face):
+            if boundary_vert_mask is not None and not boundary_vert_mask[vidx]:
+                continue
+            inner_pt = _face_corner_point(
+                lattice_verts, face, vertex_taus, corner_idx, mTypeInit, averagedTaus
+            )
+            thickness[vidx] = max(thickness[vidx], norm(lattice_verts[vidx] - inner_pt))
+
+    return thickness
+
+
+def extract_hex_boundary_faces(cells):
+    from drbutil import cantorPiKV, hexaToFaces
+
+    cells = np.asarray(cells, dtype=np.int64)
+    all_faces = np.vstack([hexaToFaces(hexa) for hexa in cells])
+    face_hashes = cantorPiKV(all_faces)
+    _, inv, counts = np.unique(face_hashes, return_inverse=True, return_counts=True)
+    return all_faces[counts[inv] == 1]
+
 
 alphaMin = 0.05
 tauMinMax = {'tri': [(1 - np.sqrt(1 - alphaMin)) / 3, 1/3],
